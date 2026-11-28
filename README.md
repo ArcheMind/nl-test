@@ -20,6 +20,16 @@ nl-test run --dir nl-tests --concurrency 4
 nl-test run --dir nl-tests --format junit > nl-test-junit.xml
 ```
 
+## Agent Skill
+
+Install the [`nl-test` skill](skills/nl-test/SKILL.md) so coding agents know how to write and run `nl-tests/**/*.nltest.yaml`:
+
+```bash
+npx skills add ArcheMind/nl-test
+```
+
+Or copy `skills/nl-test` manually into your agent's skills directory (for example `~/.agents/skills/nl-test` or `~/.claude/skills/nl-test`).
+
 ## Test / Rule Format
 
 ```markdown
