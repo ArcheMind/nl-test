@@ -66,10 +66,12 @@ tests:
     # spec_file: docs/architecture.md
 ```
 
+**Pure-preflight tests**: When `preflight` resolves both exit-0 and non-zero without `continue` (for example `if_exit_0: pass` with default `if_nonzero: fail`), `spec`/`spec_file` is optional, no AI agent is invoked (results report `agent: "preflight"`), and `--agent`/`--model` overrides do not affect the cache fingerprint.
+
 ## 3. Change Detection & Skipping
 
 Before running `preflight` or invoking an agent, `nl-test` computes a deterministic SHA-256 fingerprint for each test:
-1. Test definition (`id`, `spec` or `spec_file` content, `box`, `judgment`, `isolation`, `preflight`, `agent`, `model`).
+1. Test definition (`id`, `spec` or `spec_file` content, `box`, `judgment`, `isolation`, `preflight`, plus `agent` and `model` for agent-evaluated tests).
 2. All `context` files (relative path + SHA-256 content hash).
 3. All `watch`ed files excluding `ignore` (relative path + SHA-256 content hash).
 

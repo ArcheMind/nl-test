@@ -165,6 +165,14 @@ type Rule struct {
 	RawChecksum string `yaml:"-" json:"-"`
 }
 
+// IsPreflightOnly reports true when preflight resolves both exit-0 and non-zero
+// outcomes without continuing to an AI agent.
+func (r Rule) IsPreflightOnly() bool {
+	return r.Preflight != nil &&
+		(r.Preflight.IfExit0 == PreflightPass || r.Preflight.IfExit0 == PreflightFail) &&
+		(r.Preflight.IfNonZero == PreflightPass || r.Preflight.IfNonZero == PreflightFail)
+}
+
 // LoadRules loads all YAML test suites from dir, sorted by rule ID.
 func LoadRules(dir string) ([]Rule, error) {
 	info, err := os.Stat(dir)
@@ -253,7 +261,7 @@ func ParseSuiteFile(path string) ([]Rule, error) {
 			}
 			body = strings.TrimSpace(string(specBytes))
 		}
-		if body == "" {
+		if body == "" && !rule.IsPreflightOnly() {
 			return nil, fmt.Errorf("test %q in %s has empty 'spec'", rule.ID, path)
 		}
 

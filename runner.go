@@ -141,12 +141,14 @@ func (r *Runner) Plan(rules []Rule) ([]PlanItem, error) {
 		if len(r.cfg.Only) > 0 && !r.cfg.Only[rule.ID] {
 			continue
 		}
-		agent := r.effectiveAgent(rule)
-		model := r.effectiveModel(rule)
-		fp, err := Fingerprint(r.cfg.RepoRoot, rule, FingerprintOptions{
-			Agent: agent,
-			Model: model,
-		})
+		var fpOpts FingerprintOptions
+		if !rule.IsPreflightOnly() {
+			fpOpts = FingerprintOptions{
+				Agent: r.effectiveAgent(rule),
+				Model: r.effectiveModel(rule),
+			}
+		}
+		fp, err := Fingerprint(r.cfg.RepoRoot, rule, fpOpts)
 		if err != nil {
 			return nil, fmt.Errorf("fingerprint %s: %w", rule.ID, err)
 		}
@@ -339,6 +341,7 @@ func (r *Runner) executeOne(ctx context.Context, item PlanItem) Result {
 	defer cancel()
 
 	start := time.Now()
+	resultAgent := agent
 	var resp ExecResponse
 	var err error
 
@@ -348,19 +351,22 @@ func (r *Runner) executeOne(ctx context.Context, item PlanItem) Result {
 			action, out, preErr := runPreflight(ruleCtx, workDir, *rule.Preflight)
 			preflightOut = out
 			if preErr != nil {
+				resultAgent = "preflight"
 				return ExecResponse{Verdict: StatusError, Summary: preErr.Error()}, preErr
 			}
 			switch action {
 			case PreflightPass:
+				resultAgent = "preflight"
 				return ExecResponse{
 					Verdict: StatusPass,
 					Summary: "preflight passed",
 				}, nil
 			case PreflightFail:
+				resultAgent = "preflight"
 				return ExecResponse{
 					Verdict:  StatusFail,
 					Summary:  "preflight failed",
-					Evidence: compactLines(out, 5),
+					Evidence: tailLines(out, 20),
 				}, nil
 			}
 		}
@@ -450,7 +456,7 @@ func (r *Runner) executeOne(ctx context.Context, item PlanItem) Result {
 		Evidence:     resp.Evidence,
 		Fingerprint:  item.Fingerprint,
 		WatchedCount: item.WatchedCount,
-		Agent:        agent,
+		Agent:        resultAgent,
 		Duration:     elapsed,
 		DurationMS:   elapsed.Milliseconds(),
 	}
@@ -522,18 +528,35 @@ func aggregateResponses(attempts []ExecResponse, j Judgment) ExecResponse {
 	return rep
 }
 
-func compactLines(s string, max int) []string {
-	if s == "" {
+func tailLines(s string, max int) []string {
+	if max <= 0 {
 		return nil
 	}
-	lines := strings.Split(s, "\n")
-	if len(lines) > max {
-		lines = lines[:max]
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	raw := strings.Split(s, "\n")
+	for len(raw) > 0 && strings.TrimSpace(raw[len(raw)-1]) == "" {
+		raw = raw[:len(raw)-1]
 	}
-	return lines
+	for len(raw) > 0 && strings.TrimSpace(raw[0]) == "" {
+		raw = raw[1:]
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	if len(raw) > max {
+		raw = raw[len(raw)-max:]
+	}
+	out := make([]string, len(raw))
+	for i, line := range raw {
+		out[i] = strings.TrimRight(line, " \t\r")
+	}
+	return out
 }
 
 func (r *Runner) effectiveAgent(rule Rule) string {
+	if rule.IsPreflightOnly() {
+		return "preflight"
+	}
 	if r.cfg.Agent != "" {
 		return r.cfg.Agent
 	}
