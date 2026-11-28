@@ -112,7 +112,7 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	if cfg.DryRun {
 		cfg.Executor = DryRunExecutor{}
 	} else if cfg.Executor == nil {
-		cfg.Executor = SMExecutor{DefaultAgent: cfg.Agent}
+		cfg.Executor = SDKExecutor{DefaultAgent: cfg.Agent}
 	}
 
 	var cache *Cache

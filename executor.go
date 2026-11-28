@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
+
+	smsdk "github.com/ArcheMind/sessionman/sdk"
 )
 
 // DimensionScore records one rubric criterion's score and feedback.
@@ -45,6 +47,63 @@ type ExecResponse struct {
 // Executor runs a natural-language verification prompt against a workspace.
 type Executor interface {
 	Execute(ctx context.Context, req ExecRequest) (ExecResponse, error)
+}
+
+// ResolveExecutor selects an execution backend by name ("auto", "sdk", "sm").
+func ResolveExecutor(name, defaultAgent string) (Executor, error) {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "", "auto", "sdk":
+		return SDKExecutor{DefaultAgent: defaultAgent}, nil
+	case "sm":
+		return SMExecutor{DefaultAgent: defaultAgent}, nil
+	default:
+		return nil, fmt.Errorf("unknown executor %q (want auto|sdk|sm)", name)
+	}
+}
+
+// SDKExecutor runs verification prompts via SessionMan's Go SDK
+// (github.com/ArcheMind/sessionman/sdk), using native headless transports
+// (ACP for agy, stream-json for claude, app-server for codex, rpc for pi)
+// without requiring the `sm` binary.
+type SDKExecutor struct {
+	DefaultAgent string
+}
+
+func (e SDKExecutor) Execute(ctx context.Context, req ExecRequest) (ExecResponse, error) {
+	agent := req.Agent
+	if agent == "" {
+		agent = e.DefaultAgent
+	}
+	if agent == "" {
+		agent = "pi"
+	}
+
+	var rawLines []string
+	res, err := smsdk.RunTurn(ctx, smsdk.TurnRequest{
+		Agent:  agent,
+		Cwd:    req.WorkDir,
+		Model:  req.Model,
+		Mode:   req.Mode,
+		Prompt: req.Prompt,
+		OnLine: func(line string) {
+			rawLines = append(rawLines, line)
+		},
+	})
+	raw := strings.Join(rawLines, "\n")
+	if err != nil {
+		return ExecResponse{Verdict: StatusError, Summary: err.Error(), Raw: raw}, err
+	}
+	if res.Cancelled {
+		return ExecResponse{Verdict: StatusError, Summary: "agent turn cancelled", Raw: raw}, fmt.Errorf("%s turn cancelled", agent)
+	}
+	if res.Failure != "" {
+		return ExecResponse{Verdict: StatusError, Summary: res.Failure, Raw: raw}, fmt.Errorf("%s turn failed: %s", agent, res.Failure)
+	}
+	text := strings.TrimSpace(res.Text)
+	if text == "" {
+		text = extractTextFromOutput(raw)
+	}
+	return parseVerdict(text, req.Rule.Judgment), nil
 }
 
 // SMExecutor invokes SessionMan (`sm`) to run an agent non-interactively.
@@ -401,6 +460,18 @@ func extractTextFromOutput(raw string) string {
 				if t := collectContentText(msg["content"]); t != "" {
 					texts = append(texts, t)
 				}
+			}
+		}
+		if item, ok := obj["item"].(map[string]any); ok {
+			if itemType, _ := item["type"].(string); itemType == "agent_message" {
+				if t, ok := item["text"].(string); ok && t != "" {
+					texts = append(texts, t)
+				}
+			}
+		}
+		if obj["type"] == "result" {
+			if t, ok := obj["result"].(string); ok && t != "" {
+				texts = append(texts, t)
 			}
 		}
 		if t, ok := obj["text"].(string); ok && t != "" {

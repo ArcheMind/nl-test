@@ -43,7 +43,7 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, `NL Test — Natural-language rule & spec verifier powered by coding agents.
 
 Usage:
-  nl-test run    [--dir nl-tests] [--repo .] [--agent pi] [--model ...] [--concurrency 4] [--diff-base origin/main] [--no-cache] [--dry-run] [--format text|json|junit|github] [--only id1,id2]
+  nl-test run    [--dir nl-tests] [--repo .] [--agent pi] [--model ...] [--executor auto|sdk|sm] [--concurrency 4] [--diff-base origin/main] [--no-cache] [--dry-run] [--format text|json|junit|github] [--only id1,id2]
   nl-test status [--dir nl-tests] [--repo .] [--agent pi] [--diff-base origin/main] [--json]
   nl-test list   [--dir nl-tests] [--json]
   nl-test clean  [--repo .]`)
@@ -56,6 +56,7 @@ func cmdRun(args []string) int {
 	agent := fs.String("agent", "", "Override agent (pi|claude|codex|agy)")
 	model := fs.String("model", "", "Override model")
 	mode := fs.String("mode", "", "Execution mode (normal|yolo)")
+	executorName := fs.String("executor", "auto", "Execution backend (auto|sdk|sm)")
 	concurrency := fs.Int("concurrency", 4, "Maximum parallel rule verifications")
 	diffBase := fs.String("diff-base", "", "Optional git ref to skip rules with no matching changed files")
 	noCache := fs.Bool("no-cache", false, "Ignore cached PASS results")
@@ -70,8 +71,14 @@ func cmdRun(args []string) int {
 		fmt.Fprintf(os.Stderr, "nl-test: %v\n", err)
 		return 1
 	}
+	execImpl, err := nltest.ResolveExecutor(*executorName, *agent)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "nl-test: %v\n", err)
+		return 1
+	}
 	runner, err := nltest.NewRunner(nltest.RunnerConfig{
 		RepoRoot:    *repo,
+		Executor:    execImpl,
 		Agent:       *agent,
 		Model:       *model,
 		Mode:        *mode,
