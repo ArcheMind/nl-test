@@ -127,6 +127,9 @@ func (e SDKExecutor) ExecuteWithSession(ctx context.Context, req ExecRequest, on
 					sink.mu.Lock()
 					sink.liveUsage = parsed
 					sink.mu.Unlock()
+					if req.OnLiveUsage != nil {
+						req.OnLiveUsage(parsed)
+					}
 				}
 			},
 		})

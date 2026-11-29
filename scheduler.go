@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -106,6 +107,7 @@ type schedRule struct {
 	totalSlices     map[string]int
 	completedSlices map[string]int
 	completedFiles  []string
+	pkgRetries      map[int]int
 	nextGen         int
 
 	results []ExecResponse
@@ -147,6 +149,7 @@ func newSchedRule(
 		pending:         pending,
 		totalSlices:     totalSlices,
 		completedSlices: make(map[string]int),
+		pkgRetries:      make(map[int]int),
 		results:         make([]ExecResponse, len(packages)),
 		errs:            make([]error, len(packages)),
 		doneCh:          make(chan struct{}),
@@ -398,6 +401,16 @@ func (s *scheduler) launchAssignmentLocked(ctx context.Context, sr *schedRule, p
 		}
 	}
 
+	var liveOverflow atomic.Bool
+	var overflowTokens atomic.Int64
+	var overflowSource atomic.Value
+
+	parentCtx := sr.ctx
+	if parentCtx == nil {
+		parentCtx = ctx
+	}
+	turnCtx, turnCancel := context.WithCancel(parentCtx)
+
 	req := ExecRequest{
 		Rule:              sr.rule,
 		RepoRoot:          s.runner.cfg.RepoRoot,
@@ -414,14 +427,20 @@ func (s *scheduler) launchAssignmentLocked(ctx context.Context, sr *schedRule, p
 		Agent:             sr.agent,
 		Model:             sr.model,
 		Mode:              sr.mode,
+		OnLiveUsage: func(u ContextUsage) {
+			if u.Available && u.Tokens > s.runner.cfg.ContextWindow {
+				if liveOverflow.CompareAndSwap(false, true) {
+					overflowTokens.Store(int64(u.Tokens))
+					overflowSource.Store(u.Source)
+					turnCancel()
+				}
+			}
+		},
 	}
 	req.Prompt = BuildPackagePrompt(req)
 
 	go func() {
-		turnCtx := sr.ctx
-		if turnCtx == nil {
-			turnCtx = ctx
-		}
+		defer turnCancel()
 
 		var resp ExecResponse
 		var err error
@@ -436,6 +455,39 @@ func (s *scheduler) launchAssignmentLocked(ctx context.Context, sr *schedRule, p
 		worker.markClosed()
 		steerWG.Wait()
 
+		// Handle live mid-turn context overflow: close/await old transport stop,
+		// do NOT mark package completed, and requeue for a fresh generation (bounded).
+		if liveOverflow.Load() && parentCtx.Err() == nil {
+			closePersistentSession(resp.PersistentSession)
+			closePersistentSession(persistentSess)
+			resp.PersistentSession = nil
+			src, _ := overflowSource.Load().(string)
+			toks := int(overflowTokens.Load())
+
+			s.mu.Lock()
+			retries := sr.pkgRetries[pkgIdx]
+			if retries < 1 {
+				sr.pkgRetries[pkgIdx] = retries + 1
+				sr.pending = append([]int{pkgIdx}, sr.pending...)
+				for i, aw := range sr.active {
+					if aw == worker {
+						sr.active = append(sr.active[:i], sr.active[i+1:]...)
+						break
+					}
+				}
+				s.active--
+				fmt.Fprintf(os.Stderr, "[nl-test] live_overflow_requeue ts=%s rule=%s pkg=%d/%d old_gen=%d old_pid=%d tokens=%d window=%d source=%q -> requeuing unfinished package\n",
+					time.Now().UTC().Format(time.RFC3339Nano), sr.rule.ID, pkg.Index+1, len(sr.packages), gen, prevPID, toks, s.runner.cfg.ContextWindow, src)
+				s.cond.Broadcast()
+				s.mu.Unlock()
+				return
+			}
+			s.mu.Unlock()
+			err = fmt.Errorf("package %d exceeded context window (%d > %d, source=%s) even on fresh generation", pkg.Index+1, toks, s.runner.cfg.ContextWindow, src)
+			resp.Verdict = StatusError
+			resp.Summary = err.Error()
+		}
+
 		steerMu.Lock()
 		if len(steerErrs) > 0 && err == nil {
 			err = fmt.Errorf("live steer delivery failed: %s", strings.Join(steerErrs, "; "))
@@ -444,7 +496,7 @@ func (s *scheduler) launchAssignmentLocked(ctx context.Context, sr *schedRule, p
 		}
 		steerMu.Unlock()
 
-		if turnCtx.Err() != nil {
+		if turnCtx.Err() != nil && !liveOverflow.Load() {
 			closePersistentSession(resp.PersistentSession)
 			resp.PersistentSession = nil
 			err = turnCtx.Err()

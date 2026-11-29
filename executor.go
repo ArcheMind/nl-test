@@ -38,6 +38,7 @@ type ExecRequest struct {
 	Model              string
 	Mode               string
 	Prompt             string
+	OnLiveUsage        func(ContextUsage) `json:"-"`
 }
 
 // ExecResponse is the parsed outcome of executing a test.

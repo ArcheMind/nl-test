@@ -446,3 +446,72 @@ func TestParseProviderUsageCodexNoDoubleCount(t *testing.T) {
 		t.Fatalf("codex usage got %+v ok=%v, want 1200", u, ok)
 	}
 }
+
+func TestSchedulerLiveMidTurnOverflowRequeuesToNewGeneration(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"o1.go", "o2.go"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(strings.Repeat("k\n", 75)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var calls int
+	exec := &mockSchedulerExec{
+		onReq: func(req ExecRequest, _ *mockSteerable) (ExecResponse, error) {
+			calls++
+			switch calls {
+			case 1:
+				// Package 1 completes under window.
+				return ExecResponse{
+					Verdict:    StatusPass,
+					Summary:    "o1 ok",
+					SessionID:  "s-gen1",
+					ProcessPID: 1001,
+					Usage:      ContextUsage{Tokens: 200, Available: true, Source: "mock.live"},
+				}, nil
+			case 2:
+				// Package 2 overflows mid-turn via OnLiveUsage -> cancels turnCtx and requeues!
+				if req.OnLiveUsage != nil {
+					req.OnLiveUsage(ContextUsage{Tokens: 450, Available: true, Source: "mock.live"})
+				}
+				return ExecResponse{Verdict: StatusError, Summary: "cancelled on overflow"}, context.Canceled
+			default:
+				// Package 2 retried on fresh generation 2 with o1.go in CompletedFiles handoff!
+				return ExecResponse{
+					Verdict:    StatusPass,
+					Summary:    "o2 ok on gen2",
+					SessionID:  "s-gen2",
+					ProcessPID: 1002,
+					Usage:      ContextUsage{Tokens: 180, Available: true, Source: "mock.live"},
+				}, nil
+			}
+		},
+	}
+
+	runner, err := NewRunner(RunnerConfig{
+		RepoRoot:      dir,
+		Executor:      exec,
+		Concurrency:   1,
+		ContextWindow: 300,
+		NoCache:       true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	report, err := runner.Run(context.Background(), []Rule{
+		{ID: "live-overflow", Title: "LiveOverflow", Box: BoxWhite, Isolation: IsolationReadOnly, Watch: []string{"o*.go"}, Body: "check"},
+	})
+	if err != nil || !report.Success() {
+		t.Fatalf("expected live overflow requeue to succeed on gen2, got err=%v report=%+v", err, report)
+	}
+	if calls != 3 {
+		t.Fatalf("expected 3 calls (pkg1, pkg2 overflow, pkg2 retry), got %d", calls)
+	}
+	if exec.reqs[2].Generation != 2 || exec.reqs[2].SessionID != "" {
+		t.Fatalf("expected retry on fresh gen 2, got gen=%d session=%q", exec.reqs[2].Generation, exec.reqs[2].SessionID)
+	}
+	if len(exec.reqs[2].CompletedFiles) != 1 || exec.reqs[2].CompletedFiles[0] != "o1.go" {
+		t.Fatalf("expected handoff [o1.go] on retry, got %v", exec.reqs[2].CompletedFiles)
+	}
+}
