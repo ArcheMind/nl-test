@@ -48,9 +48,10 @@ tests:
     parallel_group: ""
     depends_on: []
     preflight:
-      run: 'rg -n -i "opencode|open code|open_code" cmd internal Makefile README.md docs'
+      run: |
+        python3 -c 'import json, pathlib; print(json.dumps([str(p) for p in pathlib.Path("internal").rglob("*.go")]))'
       if_exit_0: continue   # continue | pass | fail
-      if_nonzero: pass      # continue | pass | fail
+      if_nonzero: fail      # continue | pass | fail
     judgment:
       mode: boolean         # boolean | rubric
       min_score: 80         # rubric pass threshold (0-100)
@@ -65,6 +66,8 @@ tests:
     # Or reference an external document instead of inline spec:
     # spec_file: docs/architecture.md
 ```
+
+**Agent handoff**: When the selected action is `continue` (for either exit code), stdout must be one JSON array of workspace-relative file paths, e.g. `["internal/example.go", "source file.go"]`. The list is complete, not a watched-file sample. Use `[]` for no files; do not print logs, diffs, or source contents to stdout. Paths cannot be absolute, directories, or escape the workspace; deleted file paths are allowed for git inspection. stderr is retained separately as diagnostics and is not inserted into the agent prompt. Invalid path output is an execution error. `pass` and `fail` keep their existing exit-code behavior and accept ordinary command output.
 
 **Pure-preflight tests**: When `preflight` resolves both exit-0 and non-zero without `continue` (for example `if_exit_0: pass` with default `if_nonzero: fail`), `spec`/`spec_file` is optional, no AI agent is invoked (results report `agent: "preflight"`), and `--agent`/`--model` overrides do not affect the cache fingerprint.
 

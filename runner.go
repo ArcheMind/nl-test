@@ -3,7 +3,9 @@ package nltest
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
@@ -24,20 +26,21 @@ const (
 
 // Result holds the execution outcome for one test.
 type Result struct {
-	RuleID       string           `json:"rule_id"`
-	Title        string           `json:"title"`
-	RulePath     string           `json:"rule_path"`
-	Status       Status           `json:"status"`
-	Score        *int             `json:"score,omitempty"`
-	Dimensions   []DimensionScore `json:"dimensions,omitempty"`
-	Summary      string           `json:"summary,omitempty"`
-	Evidence     []string         `json:"evidence,omitempty"`
-	SkipReason   string           `json:"skip_reason,omitempty"`
-	Fingerprint  string           `json:"fingerprint"`
-	WatchedCount int              `json:"watched_count"`
-	Agent        string           `json:"agent,omitempty"`
-	Duration     time.Duration    `json:"duration_ns"`
-	DurationMS   int64            `json:"duration_ms"`
+	PreflightDiagnostics string           `json:"preflight_diagnostics,omitempty"`
+	RuleID               string           `json:"rule_id"`
+	Title                string           `json:"title"`
+	RulePath             string           `json:"rule_path"`
+	Status               Status           `json:"status"`
+	Score                *int             `json:"score,omitempty"`
+	Dimensions           []DimensionScore `json:"dimensions,omitempty"`
+	Summary              string           `json:"summary,omitempty"`
+	Evidence             []string         `json:"evidence,omitempty"`
+	SkipReason           string           `json:"skip_reason,omitempty"`
+	Fingerprint          string           `json:"fingerprint"`
+	WatchedCount         int              `json:"watched_count"`
+	Agent                string           `json:"agent,omitempty"`
+	Duration             time.Duration    `json:"duration_ns"`
+	DurationMS           int64            `json:"duration_ms"`
 }
 
 // PlanItem describes whether a test would run or be skipped.
@@ -344,12 +347,14 @@ func (r *Runner) executeOne(ctx context.Context, item PlanItem) Result {
 	resultAgent := agent
 	var resp ExecResponse
 	var err error
+	var preflightDiagnostics string
 
 	executeIn := func(workDir string) (ExecResponse, error) {
-		preflightOut := ""
+		var preflightFiles []string
 		if rule.Preflight != nil && !r.cfg.DryRun {
 			action, out, preErr := runPreflight(ruleCtx, workDir, *rule.Preflight)
-			preflightOut = out
+			preflightFiles = out.Files
+			preflightDiagnostics = out.Stderr
 			if preErr != nil {
 				resultAgent = "preflight"
 				return ExecResponse{Verdict: StatusError, Summary: preErr.Error()}, preErr
@@ -366,42 +371,42 @@ func (r *Runner) executeOne(ctx context.Context, item PlanItem) Result {
 				return ExecResponse{
 					Verdict:  StatusFail,
 					Summary:  "preflight failed",
-					Evidence: tailLines(out, 20),
+					Evidence: tailLines(strings.TrimSpace(out.Stdout+"\n"+out.Stderr), 20),
 				}, nil
 			}
 		}
 
 		runs := rule.Judgment.Runs
 		if runs <= 1 || r.cfg.DryRun {
-			prompt := BuildPrompt(rule, workDir, item.WatchedFiles, item.ContextFiles, preflightOut)
+			prompt := BuildPrompt(rule, workDir, item.WatchedFiles, item.ContextFiles, preflightFiles)
 			return r.cfg.Executor.Execute(ruleCtx, ExecRequest{
-				Rule:            rule,
-				RepoRoot:        r.cfg.RepoRoot,
-				WorkDir:         workDir,
-				WatchedFiles:    item.WatchedFiles,
-				ContextFiles:    item.ContextFiles,
-				PreflightOutput: preflightOut,
-				Agent:           agent,
-				Model:           model,
-				Mode:            mode,
-				Prompt:          prompt,
+				Rule:           rule,
+				RepoRoot:       r.cfg.RepoRoot,
+				WorkDir:        workDir,
+				WatchedFiles:   item.WatchedFiles,
+				ContextFiles:   item.ContextFiles,
+				PreflightFiles: preflightFiles,
+				Agent:          agent,
+				Model:          model,
+				Mode:           mode,
+				Prompt:         prompt,
 			})
 		}
 
 		attempts := make([]ExecResponse, 0, runs)
 		for k := 0; k < runs; k++ {
-			prompt := BuildPrompt(rule, workDir, item.WatchedFiles, item.ContextFiles, preflightOut)
+			prompt := BuildPrompt(rule, workDir, item.WatchedFiles, item.ContextFiles, preflightFiles)
 			res, execErr := r.cfg.Executor.Execute(ruleCtx, ExecRequest{
-				Rule:            rule,
-				RepoRoot:        r.cfg.RepoRoot,
-				WorkDir:         workDir,
-				WatchedFiles:    item.WatchedFiles,
-				ContextFiles:    item.ContextFiles,
-				PreflightOutput: preflightOut,
-				Agent:           agent,
-				Model:           model,
-				Mode:            mode,
-				Prompt:          prompt,
+				Rule:           rule,
+				RepoRoot:       r.cfg.RepoRoot,
+				WorkDir:        workDir,
+				WatchedFiles:   item.WatchedFiles,
+				ContextFiles:   item.ContextFiles,
+				PreflightFiles: preflightFiles,
+				Agent:          agent,
+				Model:          model,
+				Mode:           mode,
+				Prompt:         prompt,
 			})
 			if execErr != nil {
 				return res, execErr
@@ -446,37 +451,81 @@ func (r *Runner) executeOne(ctx context.Context, item PlanItem) Result {
 		}
 	}
 	return Result{
-		RuleID:       rule.ID,
-		Title:        rule.Title,
-		RulePath:     rule.Path,
-		Status:       status,
-		Score:        resp.Score,
-		Dimensions:   resp.Dimensions,
-		Summary:      summary,
-		Evidence:     resp.Evidence,
-		Fingerprint:  item.Fingerprint,
-		WatchedCount: item.WatchedCount,
-		Agent:        resultAgent,
-		Duration:     elapsed,
-		DurationMS:   elapsed.Milliseconds(),
+		PreflightDiagnostics: preflightDiagnostics,
+		RuleID:               rule.ID,
+		Title:                rule.Title,
+		RulePath:             rule.Path,
+		Status:               status,
+		Score:                resp.Score,
+		Dimensions:           resp.Dimensions,
+		Summary:              summary,
+		Evidence:             resp.Evidence,
+		Fingerprint:          item.Fingerprint,
+		WatchedCount:         item.WatchedCount,
+		Agent:                resultAgent,
+		Duration:             elapsed,
+		DurationMS:           elapsed.Milliseconds(),
 	}
 }
 
-func runPreflight(ctx context.Context, workDir string, p Preflight) (PreflightAction, string, error) {
+type preflightOutput struct {
+	Files  []string
+	Stdout string
+	Stderr string
+}
+
+func runPreflight(ctx context.Context, workDir string, p Preflight) (PreflightAction, preflightOutput, error) {
 	cmd := exec.CommandContext(ctx, "sh", "-c", p.Run)
 	cmd.Dir = workDir
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
 	err := cmd.Run()
-	out := strings.TrimSpace(buf.String())
-	if err == nil {
-		return p.IfExit0, out, nil
+	out := preflightOutput{Stdout: stdout.String(), Stderr: stderr.String()}
+	action := p.IfExit0
+	if err != nil {
+		if _, ok := err.(*exec.ExitError); !ok {
+			return PreflightFail, out, err
+		}
+		action = p.IfNonZero
 	}
-	if _, ok := err.(*exec.ExitError); ok {
-		return p.IfNonZero, out, nil
+	if action == PreflightContinue {
+		if err := json.Unmarshal(stdout.Bytes(), &out.Files); err != nil || out.Files == nil {
+			return action, out, fmt.Errorf("preflight continue stdout must be a JSON array of workspace-relative file paths; stdout=%q; stderr=%q", out.Stdout, out.Stderr)
+		}
+		workspace, resolveErr := filepath.EvalSymlinks(workDir)
+		if resolveErr != nil {
+			return action, out, resolveErr
+		}
+		for _, path := range out.Files {
+			clean := filepath.Clean(path)
+			if strings.ContainsRune(path, 0) || strings.Contains("/"+filepath.ToSlash(path)+"/", "/../") || path == "" || clean == "." || filepath.IsAbs(path) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+				return action, out, fmt.Errorf("preflight path must stay within workspace: %q", path)
+			}
+			full := filepath.Join(workDir, path)
+			if info, statErr := os.Stat(full); statErr == nil && info.IsDir() {
+				return action, out, fmt.Errorf("preflight path is a directory: %q", path)
+			}
+			// Deleted paths still need their nearest existing parent checked.
+			for candidate := full; ; candidate = filepath.Dir(candidate) {
+				resolved, resolveErr := filepath.EvalSymlinks(candidate)
+				if resolveErr == nil {
+					rel, relErr := filepath.Rel(workspace, resolved)
+					if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+						return action, out, fmt.Errorf("preflight path resolves outside workspace: %q", path)
+					}
+					break
+				}
+				if info, statErr := os.Lstat(candidate); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
+					return action, out, fmt.Errorf("preflight path contains an unresolved symlink: %q: %w", path, resolveErr)
+				}
+				if !os.IsNotExist(resolveErr) || candidate == filepath.Dir(candidate) {
+					return action, out, fmt.Errorf("preflight path cannot be resolved: %q: %w", path, resolveErr)
+				}
+			}
+		}
 	}
-	return PreflightFail, out, err
+	return action, out, nil
 }
 
 func aggregateResponses(attempts []ExecResponse, j Judgment) ExecResponse {

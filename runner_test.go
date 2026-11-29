@@ -288,7 +288,7 @@ tests:
     spec: "Only needed on exit 0"
   - id: 06-hybrid-continue
     preflight:
-      run: "true"
+      run: "printf '[]\\n'"
       if_exit_0: continue
       if_nonzero: fail
     spec: "Evaluated by agent"
@@ -432,5 +432,66 @@ tests:
 	got := tailLines("\n  a  \r\n  b\t\r\n\n", 20)
 	if len(got) != 2 || got[0] != "  a" || got[1] != "  b" {
 		t.Errorf("tailLines trimming got %q, want [\"  a\" \"  b\"]", strings.Join(got, "|"))
+	}
+}
+
+func TestPreflightContinuePathContract(t *testing.T) {
+	workspace := t.TempDir()
+	if err := os.Symlink(t.TempDir(), filepath.Join(workspace, "outside")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(t.TempDir(), "missing"), filepath.Join(workspace, "dangling")); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, command  string
+		exit0, nonzero PreflightAction
+		wantErr        bool
+	}{
+		{"paths and stderr", `printf '["source file.go","quote\\\".go","line\\nbreak.go","deleted.go"]'; printf 'diagnostic diff --git\\n' >&2`, PreflightContinue, PreflightFail, false},
+		{"empty list", `printf '[]'`, PreflightContinue, PreflightFail, false},
+		{"nonzero continue", `printf '["a.go"]'; exit 1`, PreflightPass, PreflightContinue, false},
+		{"raw diff rejected", `printf 'diff --git a/a.go b/a.go'`, PreflightContinue, PreflightFail, true},
+		{"empty output rejected", `true`, PreflightContinue, PreflightFail, true},
+		{"null rejected", `printf 'null'`, PreflightContinue, PreflightFail, true},
+		{"symlink traversal rejected", `printf '["outside/../a.go"]'`, PreflightContinue, PreflightFail, true},
+		{"escape rejected", `printf '["../a.go"]'`, PreflightContinue, PreflightFail, true},
+		{"absolute rejected", `printf '["/tmp/a.go"]'`, PreflightContinue, PreflightFail, true},
+		{"directory rejected", `printf '["."]'`, PreflightContinue, PreflightFail, true},
+		{"dangling symlink rejected", `printf '["dangling"]'`, PreflightContinue, PreflightFail, true},
+		{"dangling symlink child rejected", `printf '["dangling/deleted.go"]'`, PreflightContinue, PreflightFail, true},
+		{"deleted symlink escape rejected", `printf '["outside/deleted.go"]'`, PreflightContinue, PreflightFail, true},
+		{"symlink escape rejected", `printf '["outside"]'`, PreflightContinue, PreflightFail, true},
+		{"pass accepts logs", `printf 'CLEAN'`, PreflightPass, PreflightFail, false},
+		{"fail accepts logs", `printf 'failure'; printf 'details' >&2; exit 1`, PreflightPass, PreflightFail, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			action, out, err := runPreflight(context.Background(), workspace, Preflight{Run: tc.command, IfExit0: tc.exit0, IfNonZero: tc.nonzero})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("action=%s stdout=%q stderr=%q error=%v", action, out.Stdout, out.Stderr, err)
+			}
+			if tc.name == "paths and stderr" {
+				if len(out.Files) != 4 || out.Files[0] != "source file.go" || out.Files[1] != "quote\".go" || out.Files[2] != "line\nbreak.go" {
+					t.Fatalf("special-character paths changed: %#v", out.Files)
+				}
+				prompt := BuildPrompt(Rule{}, workspace, nil, nil, out.Files)
+				if strings.Contains(prompt, "diagnostic") || !strings.Contains(out.Stderr, "diagnostic diff --git") || strings.Contains(prompt, "diff --git") {
+					t.Fatalf("stderr mixed into prompt or lost: prompt=%q stderr=%q", prompt, out.Stderr)
+				}
+			}
+		})
+	}
+}
+
+func TestPreflightReviewFilesAreComplete(t *testing.T) {
+	files := make([]string, 125)
+	for i := range files {
+		files[i] = fmt.Sprintf("src/file-%03d.go", i)
+	}
+	prompt := BuildPrompt(Rule{}, t.TempDir(), files, nil, files)
+	for _, path := range files {
+		if !strings.Contains(prompt, `- "`+path+`"`) {
+			t.Fatalf("review path omitted: %s", path)
+		}
 	}
 }

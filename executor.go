@@ -22,16 +22,16 @@ type DimensionScore struct {
 
 // ExecRequest describes a single test verification task sent to an Executor.
 type ExecRequest struct {
-	Rule            Rule
-	RepoRoot        string
-	WorkDir         string
-	WatchedFiles    []string
-	ContextFiles    []string
-	PreflightOutput string
-	Agent           string
-	Model           string
-	Mode            string
-	Prompt          string
+	Rule           Rule
+	RepoRoot       string
+	WorkDir        string
+	WatchedFiles   []string
+	ContextFiles   []string
+	PreflightFiles []string
+	Agent          string
+	Model          string
+	Mode           string
+	Prompt         string
 }
 
 // ExecResponse is the parsed outcome of executing a test.
@@ -230,7 +230,7 @@ func (DryRunExecutor) Execute(_ context.Context, req ExecRequest) (ExecResponse,
 }
 
 // BuildPrompt formats the natural-language specification and context for the agent.
-func BuildPrompt(rule Rule, workDir string, watchedFiles, contextFiles []string, preflightOut string) string {
+func BuildPrompt(rule Rule, workDir string, watchedFiles, contextFiles []string, preflightFiles []string) string {
 	var b strings.Builder
 	b.WriteString("You are verifying a project test/rule in a repository.\n")
 	b.WriteString("Inspect the repository in the workspace and verify the specification below.\n")
@@ -284,10 +284,12 @@ func BuildPrompt(rule Rule, workDir string, watchedFiles, contextFiles []string,
 			fmt.Fprintf(&b, "- ... (%d more)\n", len(watchedFiles)-limit)
 		}
 	}
-	if preflightOut != "" {
-		b.WriteString("\n## Preflight Output\n```\n")
-		b.WriteString(preflightOut)
-		b.WriteString("\n```\n")
+	if preflightFiles != nil {
+		b.WriteString("\n## Preflight Review Files\nComplete list of workspace-relative paths (JSON strings; not a sample). Read these files as needed and follow necessary call chains. For deleted files, inspect their changes in git.\n")
+		for _, path := range preflightFiles {
+			encoded, _ := json.Marshal(path)
+			fmt.Fprintf(&b, "- %s\n", encoded)
+		}
 	}
 
 	b.WriteString("\n## Specification\n\n")

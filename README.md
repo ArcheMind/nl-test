@@ -30,6 +30,30 @@ npx skills add ArcheMind/nl-test
 
 Or copy `skills/nl-test` manually into your agent's skills directory (for example `~/.agents/skills/nl-test` or `~/.claude/skills/nl-test`).
 
+## Preflight review files
+
+When a preflight's final action is `continue` (including `if_nonzero: continue`),
+its stdout must be a JSON array of the complete source-file paths to review:
+
+```json
+["internal/runner.go", "internal/runner_test.go"]
+```
+
+Paths are relative to the execution workspace. Empty strings, absolute paths,
+directories, and paths escaping the workspace are rejected. Deleted source files
+may be listed so the agent can inspect their Git changes; an empty array is valid.
+Do not put logs, diffs, source bodies, or a path to a review-body artifact on
+stdout. Send diagnostics to stderr; they are retained separately and excluded
+from the initial agent prompt.
+
+The agent receives every listed path, without the ordinary 60-file truncation,
+and reads files or Git changes as needed. This does not implement automatic
+batching or a token budget. A deterministic `pass` or `fail` preflight result does
+not require the path-array contract. Without preflight, tests retain the existing
+`watch`/context path flow. The producer remains responsible for choosing the
+review scope; path input does not create incremental scope or a first-run
+baseline.
+
 ## Test / Rule Format
 
 ```markdown
@@ -47,3 +71,8 @@ isolated: false
 
 Verify that `internal/sessions/` never imports `internal/drivers/`.
 ```
+
+## Local Development
+
+Run `make test` for the Go test suite. Run `make install` to install this checkout
+into `~/.local/bin`; override `GOBIN` when using a different executable directory.
