@@ -39,8 +39,34 @@ type SessionExecutor interface {
 	ExecuteWithSession(ctx context.Context, req ExecRequest, onStart func(SteerableSession)) (ExecResponse, error)
 }
 
+type turnSink struct {
+	mu        sync.Mutex
+	rawLines  []string
+	liveUsage ContextUsage
+	liveSID   string
+}
+
+func (s *turnSink) reset(initialSID string) {
+	s.mu.Lock()
+	s.rawLines = nil
+	s.liveUsage = ContextUsage{}
+	s.liveSID = initialSID
+	s.mu.Unlock()
+}
+
+func (s *turnSink) snapshot() (raw string, lines []string, usage ContextUsage, sid string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return strings.Join(s.rawLines, "\n"), append([]string(nil), s.rawLines...), s.liveUsage, s.liveSID
+}
+
 type sdkSteerableHandle struct {
 	sess *smsession.Handle
+	sink *turnSink
+}
+
+func (h *sdkSteerableHandle) Close() error {
+	return h.sess.Close()
 }
 
 func (h *sdkSteerableHandle) Steer(ctx context.Context, message string) SteerResult {
@@ -69,45 +95,38 @@ func (e SDKExecutor) ExecuteWithSession(ctx context.Context, req ExecRequest, on
 		agent = "pi"
 	}
 
-	var (
-		mu        sync.Mutex
-		rawLines  []string
-		liveUsage ContextUsage
-		liveSID   string
-	)
-
-	var sess *smsession.Handle
+	var handle *sdkSteerableHandle
 	reused := false
-	if existing, ok := req.PersistentSession.(*smsession.Handle); ok && existing != nil {
-		sess = existing
+	if existing, ok := req.PersistentSession.(*sdkSteerableHandle); ok && existing != nil {
+		handle = existing
 		reused = true
-		liveSID = req.SessionID
+		handle.sink.reset(req.SessionID)
 	} else {
-		var err error
-		sess, err = smsession.Open(smsdk.TurnRequest{
+		sink := &turnSink{liveSID: req.SessionID}
+		sess, err := smsession.Open(smsdk.TurnRequest{
 			Agent:   agent,
 			Cwd:     req.WorkDir,
 			Model:   req.Model,
 			Mode:    req.Mode,
 			Session: req.SessionID,
 			OnLine: func(line string) {
-				mu.Lock()
-				rawLines = append(rawLines, line)
-				mu.Unlock()
+				sink.mu.Lock()
+				sink.rawLines = append(sink.rawLines, line)
+				sink.mu.Unlock()
 			},
 			OnSession: func(id string) {
 				if id == "" {
 					return
 				}
-				mu.Lock()
-				liveSID = id
-				mu.Unlock()
+				sink.mu.Lock()
+				sink.liveSID = id
+				sink.mu.Unlock()
 			},
 			OnUsage: func(u json.RawMessage) {
 				if parsed, ok := parseProviderUsageJSON(agent, u, agent+".live"); ok {
-					mu.Lock()
-					liveUsage = parsed
-					mu.Unlock()
+					sink.mu.Lock()
+					sink.liveUsage = parsed
+					sink.mu.Unlock()
 				}
 			},
 		})
@@ -118,40 +137,35 @@ func (e SDKExecutor) ExecuteWithSession(ctx context.Context, req ExecRequest, on
 			_ = sess.Close()
 			return ExecResponse{Verdict: StatusError, Summary: err.Error()}, err
 		} else if sid != "" {
-			mu.Lock()
-			liveSID = sid
-			mu.Unlock()
+			sink.mu.Lock()
+			sink.liveSID = sid
+			sink.mu.Unlock()
 		}
+		handle = &sdkSteerableHandle{sess: sess, sink: sink}
 	}
 
-	handle := &sdkSteerableHandle{sess: sess}
-	res, err := sess.Turn(ctx, req.Prompt, func() {
+	res, err := handle.sess.Turn(ctx, req.Prompt, func() {
 		if onStart != nil {
 			onStart(handle)
 		}
 	})
 
-	mu.Lock()
-	raw := strings.Join(rawLines, "\n")
-	capturedLines := append([]string(nil), rawLines...)
-	capturedUsage := liveUsage
-	capturedSID := liveSID
-	mu.Unlock()
+	raw, capturedLines, capturedUsage, capturedSID := handle.sink.snapshot()
 
 	if res.SessionID != "" {
 		capturedSID = res.SessionID
 	}
 
 	if err != nil {
-		_ = sess.Close()
+		_ = handle.Close()
 		return ExecResponse{Verdict: StatusError, Summary: err.Error(), Raw: raw, SessionID: capturedSID}, err
 	}
 	if res.Cancelled {
-		_ = sess.Close()
+		_ = handle.Close()
 		return ExecResponse{Verdict: StatusError, Summary: "agent turn cancelled", Raw: raw, SessionID: capturedSID}, fmt.Errorf("%s turn cancelled", agent)
 	}
 	if res.Failure != "" {
-		_ = sess.Close()
+		_ = handle.Close()
 		return ExecResponse{Verdict: StatusError, Summary: res.Failure, Raw: raw, SessionID: capturedSID}, fmt.Errorf("%s turn failed: %s", agent, res.Failure)
 	}
 
@@ -161,7 +175,7 @@ func (e SDKExecutor) ExecuteWithSession(ctx context.Context, req ExecRequest, on
 	}
 	resp := parseVerdict(text, req.Rule.Judgment)
 	resp.SessionID = capturedSID
-	resp.PersistentSession = sess
+	resp.PersistentSession = handle
 	if !reused && capturedSID == "" {
 		resp.SessionID = fmt.Sprintf("%s-gen%d", agent, req.Generation)
 	}
