@@ -105,37 +105,35 @@ func (e SDKExecutor) ExecuteWithSession(ctx context.Context, req ExecRequest, on
 		handle.sink.reset(req.SessionID, req.OnLiveUsage)
 	} else {
 		sink := &turnSink{liveSID: req.SessionID, onLiveUsage: req.OnLiveUsage}
-		sess, err := smsession.Open(smsdk.TurnRequest{
-			Agent:   agent,
-			Cwd:     req.WorkDir,
-			Model:   req.Model,
-			Mode:    req.Mode,
-			Session: req.SessionID,
-			OnLine: func(line string) {
+		turn, err := smTurnRequest(agent, req)
+		if err != nil {
+			return ExecResponse{Verdict: StatusError, Summary: err.Error()}, err
+		}
+		turn.OnLine = func(line string) {
+			sink.mu.Lock()
+			sink.rawLines = append(sink.rawLines, line)
+			sink.mu.Unlock()
+		}
+		turn.OnSession = func(id string) {
+			if id == "" {
+				return
+			}
+			sink.mu.Lock()
+			sink.liveSID = id
+			sink.mu.Unlock()
+		}
+		turn.OnUsage = func(u json.RawMessage) {
+			if parsed, ok := parseProviderUsageJSON(agent, u, agent+".live"); ok {
 				sink.mu.Lock()
-				sink.rawLines = append(sink.rawLines, line)
+				sink.liveUsage = parsed
+				cb := sink.onLiveUsage
 				sink.mu.Unlock()
-			},
-			OnSession: func(id string) {
-				if id == "" {
-					return
+				if cb != nil {
+					cb(parsed)
 				}
-				sink.mu.Lock()
-				sink.liveSID = id
-				sink.mu.Unlock()
-			},
-			OnUsage: func(u json.RawMessage) {
-				if parsed, ok := parseProviderUsageJSON(agent, u, agent+".live"); ok {
-					sink.mu.Lock()
-					sink.liveUsage = parsed
-					cb := sink.onLiveUsage
-					sink.mu.Unlock()
-					if cb != nil {
-						cb(parsed)
-					}
-				}
-			},
-		})
+			}
+		}
+		sess, err := smsession.Open(turn)
 		if err != nil {
 			return ExecResponse{Verdict: StatusError, Summary: err.Error()}, err
 		}

@@ -59,6 +59,8 @@ done
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// SDK spawns now carry an isolated config dir under HOME.
+	t.Setenv("HOME", t.TempDir())
 
 	resp, err := (SDKExecutor{}).Execute(context.Background(), ExecRequest{
 		Agent:   "agy",
@@ -82,5 +84,37 @@ func TestExtractTextFromOutputFormats(t *testing.T) {
 	claudeOut := `{"type":"result","result":"VERDICT: PASS"}`
 	if got := extractTextFromOutput(claudeOut); got != "VERDICT: PASS" {
 		t.Fatalf("claude extract got %q", got)
+	}
+}
+
+func TestSMTurnRequestUsesIsolatedConfigDir(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	want := filepath.Join(home, ".local", "state", "nl-test", "config")
+
+	req := ExecRequest{WorkDir: home, Model: "deepseek/deepseek-flash", Mode: "yolo", SessionID: "s1"}
+	turn, err := smTurnRequest("pi", req)
+	if err != nil {
+		t.Fatalf("smTurnRequest: %v", err)
+	}
+	if turn.ConfigDir != want {
+		t.Fatalf("ConfigDir = %q, want %q", turn.ConfigDir, want)
+	}
+	if turn.Agent != "pi" || turn.Model != req.Model || turn.Mode != req.Mode || turn.Session != req.SessionID || turn.Cwd != req.WorkDir {
+		t.Fatalf("request fields not carried: %+v", turn)
+	}
+	entries, err := os.ReadDir(want)
+	if err != nil {
+		t.Fatalf("config dir not created: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("config dir not empty: %v", entries)
+	}
+}
+
+func TestSMTurnRequestFailsWithoutHome(t *testing.T) {
+	t.Setenv("HOME", "")
+	if _, err := smTurnRequest("pi", ExecRequest{}); err == nil {
+		t.Fatal("expected error when HOME is unresolvable")
 	}
 }

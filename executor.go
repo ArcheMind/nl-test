@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -72,6 +74,36 @@ func ResolveExecutor(name, defaultAgent string) (Executor, error) {
 	}
 }
 
+// isolatedConfigDir keeps nl-test's agent spawns off the user's own agent
+// config so verdicts don't depend on personal skills, prompts or settings.
+func isolatedConfigDir() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve HOME for nl-test config dir: %w", err)
+	}
+	dir := filepath.Join(home, ".local", "state", "nl-test", "config")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", fmt.Errorf("create nl-test config dir %s: %w", dir, err)
+	}
+	return dir, nil
+}
+
+// smTurnRequest builds the base sm request shared by every SDK call site.
+func smTurnRequest(agent string, req ExecRequest) (smsdk.TurnRequest, error) {
+	configDir, err := isolatedConfigDir()
+	if err != nil {
+		return smsdk.TurnRequest{}, err
+	}
+	return smsdk.TurnRequest{
+		Agent:     agent,
+		Cwd:       req.WorkDir,
+		Model:     req.Model,
+		Mode:      req.Mode,
+		Session:   req.SessionID,
+		ConfigDir: configDir,
+	}, nil
+}
+
 // SDKExecutor runs verification prompts via SessionMan's Go SDK
 // (github.com/ArcheMind/sessionman/sdk), using native headless transports
 // (ACP for agy, stream-json for claude, app-server for codex, rpc for pi)
@@ -89,18 +121,16 @@ func (e SDKExecutor) Execute(ctx context.Context, req ExecRequest) (ExecResponse
 		agent = "pi"
 	}
 
+	turn, err := smTurnRequest(agent, req)
+	if err != nil {
+		return ExecResponse{Verdict: StatusError, Summary: err.Error()}, err
+	}
+	turn.Prompt = req.Prompt
 	var rawLines []string
-	res, err := smsdk.RunTurn(ctx, smsdk.TurnRequest{
-		Agent:   agent,
-		Cwd:     req.WorkDir,
-		Model:   req.Model,
-		Mode:    req.Mode,
-		Session: req.SessionID,
-		Prompt:  req.Prompt,
-		OnLine: func(line string) {
-			rawLines = append(rawLines, line)
-		},
-	})
+	turn.OnLine = func(line string) {
+		rawLines = append(rawLines, line)
+	}
+	res, err := smsdk.RunTurn(ctx, turn)
 	raw := strings.Join(rawLines, "\n")
 	if err != nil {
 		return ExecResponse{Verdict: StatusError, Summary: err.Error(), Raw: raw, SessionID: res.SessionID}, err

@@ -477,6 +477,8 @@ done
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// SDK spawns now carry an isolated config dir under HOME.
+	t.Setenv("HOME", t.TempDir())
 
 	ex := SDKExecutor{DefaultAgent: "pi"}
 	var turn1Tokens, turn2Tokens int
