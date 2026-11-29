@@ -107,8 +107,6 @@ type schedRule struct {
 	totalSlices     map[string]int
 	completedSlices map[string]int
 	completedFiles  []string
-	pkgRetries      map[int]int
-	pkgForceFresh   map[int]bool
 	nextGen         int
 
 	results []ExecResponse
@@ -150,8 +148,6 @@ func newSchedRule(
 		pending:         pending,
 		totalSlices:     totalSlices,
 		completedSlices: make(map[string]int),
-		pkgRetries:      make(map[int]int),
-		pkgForceFresh:   make(map[int]bool),
 		results:         make([]ExecResponse, len(packages)),
 		errs:            make([]error, len(packages)),
 		doneCh:          make(chan struct{}),
@@ -318,30 +314,26 @@ func (s *scheduler) launchAssignmentLocked(ctx context.Context, sr *schedRule, p
 	var retiredReason string
 
 	// Prefer reusing an existing idle same-test agent if its measured context
-	// usage is known and within the configured window, unless this package was
-	// requeued from a live overflow and must use a fresh generation.
-	if !sr.pkgForceFresh[pkgIdx] {
-		for len(sr.idle) > 0 {
-			cand := sr.idle[len(sr.idle)-1]
-			sr.idle = sr.idle[:len(sr.idle)-1]
-			if cand.Usage.Available && cand.Usage.Tokens <= s.runner.cfg.ContextWindow {
-				reuse = cand
-				break
-			}
-			closePersistentSession(cand.PersistentSession)
-			retiredFromID = cand.NativeSessionID
-			retiredFromPID = cand.ProcessPID
-			retiredFromGen = cand.Generation
-			if !cand.Usage.Available {
-				retiredReason = fmt.Sprintf("usage_unavailable(source=%s)", cand.Usage.Source)
-			} else {
-				retiredReason = fmt.Sprintf("context_exceeded(%d>%d,source=%s)", cand.Usage.Tokens, s.runner.cfg.ContextWindow, cand.Usage.Source)
-			}
-			fmt.Fprintf(os.Stderr, "[nl-test] rotate ts=%s rule=%s old_gen=%d old_pid=%d old_session=%q reason=%s -> closing old process and spawning new generation\n",
-				time.Now().UTC().Format(time.RFC3339Nano), sr.rule.ID, retiredFromGen, retiredFromPID, retiredFromID, retiredReason)
+	// usage is known and within the configured window.
+	for len(sr.idle) > 0 {
+		cand := sr.idle[len(sr.idle)-1]
+		sr.idle = sr.idle[:len(sr.idle)-1]
+		if cand.Usage.Available && cand.Usage.Tokens <= s.runner.cfg.ContextWindow {
+			reuse = cand
+			break
 		}
+		closePersistentSession(cand.PersistentSession)
+		retiredFromID = cand.NativeSessionID
+		retiredFromPID = cand.ProcessPID
+		retiredFromGen = cand.Generation
+		if !cand.Usage.Available {
+			retiredReason = fmt.Sprintf("usage_unavailable(source=%s)", cand.Usage.Source)
+		} else {
+			retiredReason = fmt.Sprintf("context_exceeded(%d>%d,source=%s)", cand.Usage.Tokens, s.runner.cfg.ContextWindow, cand.Usage.Source)
+		}
+		fmt.Fprintf(os.Stderr, "[nl-test] rotate ts=%s rule=%s old_gen=%d old_pid=%d old_session=%q reason=%s -> closing old process and spawning new generation\n",
+			time.Now().UTC().Format(time.RFC3339Nano), sr.rule.ID, retiredFromGen, retiredFromPID, retiredFromID, retiredReason)
 	}
-	delete(sr.pkgForceFresh, pkgIdx)
 
 	var gen int
 	var sessionID string
@@ -408,8 +400,6 @@ func (s *scheduler) launchAssignmentLocked(ctx context.Context, sr *schedRule, p
 	}
 
 	var liveOverflow atomic.Bool
-	var overflowTokens atomic.Int64
-	var overflowSource atomic.Value
 
 	parentCtx := sr.ctx
 	if parentCtx == nil {
@@ -435,10 +425,10 @@ func (s *scheduler) launchAssignmentLocked(ctx context.Context, sr *schedRule, p
 		Mode:              sr.mode,
 		OnLiveUsage: func(u ContextUsage) {
 			if u.Available && u.Tokens > s.runner.cfg.ContextWindow {
+				// The turn is allowed to finish; the idle-reuse gate retires the session afterwards.
 				if liveOverflow.CompareAndSwap(false, true) {
-					overflowTokens.Store(int64(u.Tokens))
-					overflowSource.Store(u.Source)
-					turnCancel()
+					fmt.Fprintf(os.Stderr, "[nl-test] live_overflow ts=%s rule=%s pkg=%d/%d gen=%d tokens=%d window=%d source=%q\n",
+						time.Now().UTC().Format(time.RFC3339Nano), sr.rule.ID, pkg.Index+1, len(sr.packages), gen, u.Tokens, s.runner.cfg.ContextWindow, u.Source)
 				}
 			}
 		},
@@ -461,44 +451,6 @@ func (s *scheduler) launchAssignmentLocked(ctx context.Context, sr *schedRule, p
 		worker.markClosed()
 		steerWG.Wait()
 
-		// Handle live mid-turn context overflow: close/await old transport stop,
-		// do NOT mark package completed, and requeue for a fresh generation (bounded).
-		if liveOverflow.Load() && parentCtx.Err() == nil {
-			closePersistentSession(resp.PersistentSession)
-			closePersistentSession(persistentSess)
-			resp.PersistentSession = nil
-			src, _ := overflowSource.Load().(string)
-			toks := int(overflowTokens.Load())
-
-			s.mu.Lock()
-			retries := sr.pkgRetries[pkgIdx]
-			if retries < 1 {
-				sr.pkgRetries[pkgIdx] = retries + 1
-				sr.pkgForceFresh[pkgIdx] = true
-				sr.pending = append([]int{pkgIdx}, sr.pending...)
-				for i, aw := range sr.active {
-					if aw == worker {
-						sr.active = append(sr.active[:i], sr.active[i+1:]...)
-						break
-					}
-				}
-				s.active--
-				oldPID := prevPID
-				if resp.ProcessPID != 0 {
-					oldPID = resp.ProcessPID
-				}
-				fmt.Fprintf(os.Stderr, "[nl-test] live_overflow_requeue ts=%s rule=%s pkg=%d/%d old_gen=%d old_pid=%d tokens=%d window=%d source=%q -> requeuing unfinished package\n",
-					time.Now().UTC().Format(time.RFC3339Nano), sr.rule.ID, pkg.Index+1, len(sr.packages), gen, oldPID, toks, s.runner.cfg.ContextWindow, src)
-				s.cond.Broadcast()
-				s.mu.Unlock()
-				return
-			}
-			s.mu.Unlock()
-			err = fmt.Errorf("package %d exceeded context window (%d > %d, source=%s) even on fresh generation", pkg.Index+1, toks, s.runner.cfg.ContextWindow, src)
-			resp.Verdict = StatusError
-			resp.Summary = err.Error()
-		}
-
 		steerMu.Lock()
 		if len(steerErrs) > 0 && err == nil {
 			err = fmt.Errorf("live steer delivery failed: %s", strings.Join(steerErrs, "; "))
@@ -513,7 +465,7 @@ func (s *scheduler) launchAssignmentLocked(ctx context.Context, sr *schedRule, p
 			err = parentCtx.Err()
 			resp.Verdict = StatusError
 			resp.Summary = parentCtx.Err().Error()
-		} else if turnCtx.Err() != nil && !liveOverflow.Load() {
+		} else if turnCtx.Err() != nil {
 			closePersistentSession(resp.PersistentSession)
 			resp.PersistentSession = nil
 			err = turnCtx.Err()

@@ -447,75 +447,6 @@ func TestParseProviderUsageCodexNoDoubleCount(t *testing.T) {
 	}
 }
 
-func TestSchedulerLiveMidTurnOverflowRequeuesToNewGeneration(t *testing.T) {
-	dir := t.TempDir()
-	for _, name := range []string{"o1.go", "o2.go"} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(strings.Repeat("k\n", 75)), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	var calls int
-	exec := &mockSchedulerExec{
-		onReq: func(req ExecRequest, _ *mockSteerable) (ExecResponse, error) {
-			calls++
-			switch calls {
-			case 1:
-				// Package 1 completes under window.
-				return ExecResponse{
-					Verdict:    StatusPass,
-					Summary:    "o1 ok",
-					SessionID:  "s-gen1",
-					ProcessPID: 1001,
-					Usage:      ContextUsage{Tokens: 200, Available: true, Source: "mock.live"},
-				}, nil
-			case 2:
-				// Package 2 overflows mid-turn via OnLiveUsage -> cancels turnCtx and requeues!
-				if req.OnLiveUsage != nil {
-					req.OnLiveUsage(ContextUsage{Tokens: 450, Available: true, Source: "mock.live"})
-				}
-				return ExecResponse{Verdict: StatusError, Summary: "cancelled on overflow"}, context.Canceled
-			default:
-				// Package 2 retried on fresh generation 2 with o1.go in CompletedFiles handoff!
-				return ExecResponse{
-					Verdict:    StatusPass,
-					Summary:    "o2 ok on gen2",
-					SessionID:  "s-gen2",
-					ProcessPID: 1002,
-					Usage:      ContextUsage{Tokens: 180, Available: true, Source: "mock.live"},
-				}, nil
-			}
-		},
-	}
-
-	runner, err := NewRunner(RunnerConfig{
-		RepoRoot:      dir,
-		Executor:      exec,
-		Concurrency:   1,
-		ContextWindow: 300,
-		NoCache:       true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	report, err := runner.Run(context.Background(), []Rule{
-		{ID: "live-overflow", Title: "LiveOverflow", Box: BoxWhite, Isolation: IsolationReadOnly, Watch: []string{"o*.go"}, Body: "check"},
-	})
-	if err != nil || !report.Success() {
-		t.Fatalf("expected live overflow requeue to succeed on gen2, got err=%v report=%+v", err, report)
-	}
-	if calls != 3 {
-		t.Fatalf("expected 3 calls (pkg1, pkg2 overflow, pkg2 retry), got %d", calls)
-	}
-	if exec.reqs[2].Generation != 2 || exec.reqs[2].SessionID != "" {
-		t.Fatalf("expected retry on fresh gen 2, got gen=%d session=%q", exec.reqs[2].Generation, exec.reqs[2].SessionID)
-	}
-	if len(exec.reqs[2].CompletedFiles) != 1 || exec.reqs[2].CompletedFiles[0] != "o1.go" {
-		t.Fatalf("expected handoff [o1.go] on retry, got %v", exec.reqs[2].CompletedFiles)
-	}
-}
-
 func TestSDKExecutorReusedHandleUpdatesOnLiveUsageCallback(t *testing.T) {
 	dir := t.TempDir()
 	mockBin := filepath.Join(dir, "pi")
@@ -575,67 +506,7 @@ done
 	}
 }
 
-func TestSchedulerLiveOverflowForcesFreshGenOverIdle(t *testing.T) {
-	dir := t.TempDir()
-	for _, name := range []string{"f1.go", "f2.go"} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(strings.Repeat("a\n", 75)), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	var calls int
-	exec := &mockSchedulerExec{
-		onReq: func(req ExecRequest, _ *mockSteerable) (ExecResponse, error) {
-			calls++
-			switch calls {
-			case 1:
-				// Pkg 1 finishes under window -> leaves an idle session in sr.idle!
-				return ExecResponse{
-					Verdict:   StatusPass,
-					Summary:   "f1 ok",
-					SessionID: "idle-gen1",
-					Usage:     ContextUsage{Tokens: 150, Available: true, Source: "mock.live"},
-				}, nil
-			case 2:
-				// Pkg 2 reuses idle-gen1 and overflows live -> must requeue with pkgForceFresh!
-				if req.OnLiveUsage != nil {
-					req.OnLiveUsage(ContextUsage{Tokens: 450, Available: true, Source: "mock.live"})
-				}
-				return ExecResponse{Verdict: StatusError, Summary: "overflow", ProcessPID: 2001}, context.Canceled
-			default:
-				// Even if another idle session existed, retry MUST use a fresh generation (SessionID == "").
-				return ExecResponse{
-					Verdict:   StatusPass,
-					Summary:   "f2 ok",
-					SessionID: "fresh-gen2",
-					Usage:     ContextUsage{Tokens: 120, Available: true, Source: "mock.live"},
-				}, nil
-			}
-		},
-	}
-
-	runner, err := NewRunner(RunnerConfig{
-		RepoRoot:      dir,
-		Executor:      exec,
-		Concurrency:   1,
-		ContextWindow: 300,
-		NoCache:       true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	report, err := runner.Run(context.Background(), []Rule{
-		{ID: "force-fresh", Title: "ForceFresh", Box: BoxWhite, Isolation: IsolationReadOnly, Watch: []string{"f*.go"}, Body: "check"},
-	})
-	if err != nil || !report.Success() {
-		t.Fatalf("expected success, got err=%v report=%+v", err, report)
-	}
-	if exec.reqs[2].Generation != 2 || exec.reqs[2].SessionID != "" {
-		t.Fatalf("expected forced fresh generation 2 with empty SessionID, got gen=%d session=%q", exec.reqs[2].Generation, exec.reqs[2].SessionID)
-	}
-}
-
-func TestSchedulerParentCancelWithLiveOverflowAlwaysErrors(t *testing.T) {
+func TestSchedulerParentCancelLatePassIsError(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "p.go"), []byte("package p\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -644,11 +515,7 @@ func TestSchedulerParentCancelWithLiveOverflowAlwaysErrors(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	exec := &mockSchedulerExec{
 		onReq: func(req ExecRequest, _ *mockSteerable) (ExecResponse, error) {
-			if req.OnLiveUsage != nil {
-				req.OnLiveUsage(ContextUsage{Tokens: 999, Available: true, Source: "mock.live"})
-			}
 			cancel()
-			// Even if executor returns PASS late after parent cancel + liveOverflow, must be ERROR!
 			return ExecResponse{Verdict: StatusPass, Summary: "late pass"}, nil
 		},
 	}
@@ -664,12 +531,86 @@ func TestSchedulerParentCancelWithLiveOverflowAlwaysErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	report, err := runner.Run(ctx, []Rule{
-		{ID: "parent-cancel-overflow", Title: "ParentCancel", Box: BoxWhite, Isolation: IsolationReadOnly, Watch: []string{"p.go"}, Body: "check"},
+		{ID: "parent-cancel", Title: "ParentCancel", Box: BoxWhite, Isolation: IsolationReadOnly, Watch: []string{"p.go"}, Body: "check"},
 	})
 	if err != nil {
 		t.Fatalf("Run error: %v", err)
 	}
 	if report.Success() || report.Errors != 1 || report.Passed != 0 {
-		t.Fatalf("expected ERROR and no PASS when parent cancelled alongside liveOverflow, got %+v", report)
+		t.Fatalf("expected ERROR and no PASS when parent cancelled, got %+v", report)
+	}
+}
+
+func TestSchedulerLiveOverflowFinishesTurnAndRetiresSession(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"o1.go", "o2.go", "z1.go"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(strings.Repeat("k\n", 75)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	callsByRule := map[string]int{}
+	exec := &mockSchedulerExec{
+		onReq: func(req ExecRequest, _ *mockSteerable) (ExecResponse, error) {
+			callsByRule[req.Rule.ID]++
+			if req.Rule.ID == "live-overflow" && callsByRule[req.Rule.ID] == 1 {
+				if req.OnLiveUsage != nil {
+					req.OnLiveUsage(ContextUsage{Tokens: 450, Available: true, Source: "mock.live"})
+				}
+				return ExecResponse{
+					Verdict:   StatusPass,
+					Summary:   "o1 ok despite overflow",
+					SessionID: "s-gen1",
+					Usage:     ContextUsage{Tokens: 450, Available: true, Source: "mock.live"},
+				}, nil
+			}
+			return ExecResponse{
+				Verdict:   StatusPass,
+				Summary:   "ok",
+				SessionID: fmt.Sprintf("s-%s-%d", req.Rule.ID, callsByRule[req.Rule.ID]),
+				Usage:     ContextUsage{Tokens: 100, Available: true, Source: "mock.live"},
+			}, nil
+		},
+	}
+
+	runner, err := NewRunner(RunnerConfig{
+		RepoRoot:      dir,
+		Executor:      exec,
+		Concurrency:   1,
+		ContextWindow: 300,
+		NoCache:       true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	report, err := runner.Run(context.Background(), []Rule{
+		{ID: "live-overflow", Title: "LiveOverflow", Box: BoxWhite, Isolation: IsolationReadOnly, Watch: []string{"o*.go"}, Body: "check"},
+		{ID: "other-rule", Title: "Other", Box: BoxWhite, Isolation: IsolationReadOnly, Watch: []string{"z*.go"}, Body: "check"},
+	})
+	if err != nil || !report.Success() {
+		t.Fatalf("expected overflowed turn to complete with its verdict, got err=%v report=%+v", err, report)
+	}
+	if callsByRule["live-overflow"] != 2 || callsByRule["other-rule"] != 1 {
+		t.Fatalf("expected no retry (live-overflow=2, other-rule=1 calls), got %v", callsByRule)
+	}
+
+	var overflowReqs []ExecRequest
+	for _, r := range exec.reqs {
+		switch r.Rule.ID {
+		case "live-overflow":
+			overflowReqs = append(overflowReqs, r)
+		case "other-rule":
+			if len(r.CompletedFiles) != 0 {
+				t.Fatalf("expected no cross-rule handoff for other-rule, got %v", r.CompletedFiles)
+			}
+		}
+	}
+	next := overflowReqs[1]
+	if next.Generation != 2 || next.SessionID != "" {
+		t.Fatalf("expected package 2 on new gen 2 with empty session, got gen=%d session=%q", next.Generation, next.SessionID)
+	}
+	if len(next.CompletedFiles) != 1 || next.CompletedFiles[0] != "o1.go" {
+		t.Fatalf("expected handoff [o1.go] from the same rule only, got %v", next.CompletedFiles)
 	}
 }
