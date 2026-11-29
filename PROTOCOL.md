@@ -100,3 +100,31 @@ If `.nl-test/cache.json` records a `PASS` for the exact same fingerprint (and `-
 - **`boolean` mode**: Agent must return `PASS` or `FAIL` with verifiable `evidence` (`file:line` or command output).
 - **`rubric` mode**: Agent scores each criterion (`0-100`), computes the weighted score, and passes iff `score >= min_score`.
 - When `runs > 1`, `nl-test` executes `runs` independent attempts and aggregates via `median` (rubric), `majority` (boolean), or `all`.
+
+## 6. Project NL Test Contracts
+
+A project can place a normal v1 suite at `nl-tests/meta.nltest.yaml`.
+Its tests are contracts reviewing ordinary NL Test **definitions** in that
+file's directory and all descendants. All `meta.nltest.yaml` suites are excluded
+from review targets. Nested meta suites govern their own subtrees, so ordinary
+tests in those subtrees are subject to both ancestor and local contracts.
+
+`nl-test run` finishes all applicable contracts before starting ordinary tests.
+Any contract failure or error blocks the selected ordinary tests and makes the
+run unsuccessful. `--only` retains contracts applying to the selected ordinary
+tests; it cannot bypass them. Contracts use the normal executor, evidence,
+reporting, and passing-result cache. `status` and `list` include contracts without
+executing them. An unchanged cached contract pass satisfies the gate.
+
+Contract review targets are automatically derived from discovered ordinary suite
+files, replacing the contract's `watch`/`ignore`; `context` remains available for
+project requirements. Definition edits, additions, deletions, and referenced
+`spec_file` changes invalidate cached contract passes. `--diff-base` cannot skip
+an uncached contract. Contracts review definitions without running the governed
+tests' preflights or business specifications; they do not recursively invoke
+`nl-test`. Existing suite fields, including a contract's own preflight, retain
+their normal meaning. IDs remain unique across all suites.
+
+Copy `templates/meta.nltest.yaml` into a project's `nl-tests/meta.nltest.yaml`
+and edit its criteria to express the project's rules. No meta suite means no
+contract gate. Keep meta suites inside the discovery directory passed by `--dir`.

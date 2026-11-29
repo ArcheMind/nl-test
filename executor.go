@@ -288,6 +288,9 @@ func BuildPackagePrompt(req ExecRequest) string {
 	if req.Package != nil && req.TotalPackages > 0 {
 		fmt.Fprintf(&b, "Assigned Package: %d of %d (estimated content tokens: %d)\n", req.Package.Index+1, req.TotalPackages, req.Package.EstimatedContentTokens)
 	}
+	if rule.Meta {
+		b.WriteString("Project NL Test contract: review only the ordinary NL Test definitions in the assigned files against this contract. Do NOT execute their business specifications, preflights, or nested nl-test commands. Other meta.nltest.yaml files are excluded from this review.\n")
+	}
 	if rule.Box == BoxBlack {
 		b.WriteString("Approach: BLACK-BOX — verify behavior via CLI commands, outputs, docs, and preflight results; do NOT inspect internal source files.\n")
 	} else if rule.Box == BoxWhite {
@@ -343,7 +346,7 @@ func BuildPackagePrompt(req ExecRequest) string {
 			b.WriteString("Focus on the newly assigned file package above; do not re-scan completed files unless needed for call-chain context.\n")
 		}
 	} else {
-		if rule.Box != BoxBlack && len(watchedFiles) > 0 {
+		if (rule.Meta || rule.Box != BoxBlack) && len(watchedFiles) > 0 {
 			limit := len(watchedFiles)
 			if limit > 60 {
 				limit = 60

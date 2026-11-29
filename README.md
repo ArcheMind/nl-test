@@ -56,23 +56,24 @@ not require the path-array contract. Without preflight, tests retain the existin
 review scope; path input does not create incremental scope or a first-run
 baseline.
 
+## Project NL Test Contracts
+
+Place a standard suite at `nl-tests/meta.nltest.yaml` to define rules for the
+project's NL Test definitions. Applicable contracts run before ordinary tests;
+failure blocks execution, including when selecting ordinary tests with `--only`.
+Nested meta suites apply to their directory and descendants. Contract results
+use the existing change-aware cache.
+
+Start by copying [`templates/meta.nltest.yaml`](templates/meta.nltest.yaml) to
+`nl-tests/meta.nltest.yaml` and edit the criteria for your project. Contracts
+review definitions rather than execute the tests they govern.
+See [the protocol](PROTOCOL.md#6-project-nl-test-contracts) for scope and caching.
+
 ## Test / Rule Format
 
-```markdown
----
-id: no-cross-layer-leak
-watch:
-  - "internal/sessions/**"
-ignore:
-  - "**/*.md"
-agent: pi
-isolated: false
----
-
-# No cross-layer dependency
-
-Verify that `internal/sessions/` never imports `internal/drivers/`.
-```
+Use YAML suites with `version: "1"`, optional `defaults`, and `tests` containing
+an `id`, `box`, and `spec` (or a deterministic preflight). See the complete
+[protocol and example](PROTOCOL.md#2-schema-version-1).
 
 ## Local Development
 

@@ -143,6 +143,8 @@ type Rule struct {
 	ID            string        `yaml:"id" json:"id"`
 	Title         string        `yaml:"title" json:"title"`
 	Path          string        `yaml:"-" json:"path"`
+	Meta          bool          `yaml:"-" json:"meta,omitempty"`
+	MetaFiles     []string      `yaml:"-" json:"meta_files,omitempty"`
 	GoalChain     []string      `yaml:"-" json:"goal_chain,omitempty"`
 	Origin        *Origin       `yaml:"origin" json:"origin,omitempty"`
 	Watch         []string      `yaml:"watch" json:"watch"`
@@ -213,6 +215,7 @@ func LoadRules(dir string) ([]Rule, error) {
 			if prev, ok := seen[rule.ID]; ok {
 				return fmt.Errorf("duplicate rule id %q in %s and %s", rule.ID, prev, path)
 			}
+			rule.Meta = entry.Name() == "meta.nltest.yaml"
 			rule.GoalChain = chain
 			rule.RawChecksum = computeRuleChecksum(rule)
 			seen[rule.ID] = path
@@ -222,6 +225,29 @@ func LoadRules(dir string) ([]Rule, error) {
 	})
 	if err != nil {
 		return nil, err
+	}
+	for i := range rules {
+		if !rules[i].Meta {
+			continue
+		}
+		scope := filepath.Dir(rules[i].Path)
+		checksums := rules[i].RawChecksum
+		seenFiles := make(map[string]bool)
+		for _, target := range rules {
+			if target.Meta {
+				continue
+			}
+			rel, err := filepath.Rel(scope, target.Path)
+			if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				checksums += target.RawChecksum
+				if !seenFiles[target.Path] {
+					rules[i].MetaFiles = append(rules[i].MetaFiles, target.Path)
+					seenFiles[target.Path] = true
+				}
+			}
+		}
+		sort.Strings(rules[i].MetaFiles)
+		rules[i].RawChecksum = sha256Hex([]byte(checksums))
 	}
 	sort.Slice(rules, func(i, j int) bool { return rules[i].ID < rules[j].ID })
 	return rules, nil

@@ -18,3 +18,10 @@ Adding tests:
 - The agent receives the complete path list without a 60-file truncation. `nl-test` schedules work in `test x file package` units (conservative byte-based packing upper bound <= `2/3` of `--context-window`, distinct from provider-measured runtime context usage), prioritizes different tests over extra packages of the same test, reuses idle same-test sessions under `--context-window`, steers other active same-test workers on every assignment, and rotates to a fresh generation with an English handoff when measured context exceeds `--context-window`. Do not emit diffs, source bodies, or a path to a review-body artifact in place of the source-file list. A deterministic `pass` or `fail` result does not require this JSON contract. Tests without preflight retain the existing `watch`/context path flow.
 - The preflight producer still chooses the review scope. The path-array contract does not implement incremental scope or a first-run baseline.
 - After editing, run `nl-test status` to verify syntax and non-zero `watch` matches. Run `nl-test --help` for full flags.
+
+Project contracts:
+
+- Copy `templates/meta.nltest.yaml` from the nl-test distribution into the project's `nl-tests/meta.nltest.yaml`, then edit its criteria to express project rules.
+- Meta suites use the ordinary suite format and review ordinary NL Test definitions in their directory and descendants; all meta suites are excluded from review targets. Nested suites add local contracts.
+- `run` checks applicable contracts before ordinary tests and blocks business execution on contract failure/error. `--only` retains the selected ordinary tests' contracts. `status`/`list` show contracts without executing them.
+- Meta review scope and cache inputs are derived automatically from discovered ordinary suites; `watch`/`ignore` do not override that scope. Use `context` for project requirements. Do not execute governed business specifications while reviewing definitions.

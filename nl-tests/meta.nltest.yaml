@@ -1,0 +1,21 @@
+version: "1"
+defaults:
+  box: whitebox
+  isolation: readonly
+tests:
+  - id: project-nl-test-contract
+    title: NL Tests express project interests and verifiable contracts
+    origin:
+      date: "2026-11-29"
+      ref: "Project NL Test contract"
+      quote: "Project rules apply to the project's NL Test definitions."
+    spec: |
+      Review the ordinary NL Test definitions in this directory and its subdirectories.
+      Each test must serve an identifiable project interest, with directory names
+      expressing the causal chain from that interest to the tested contract.
+      Its origin must identify the requirement that justifies the test.
+      Its specification must state an observable contract and require verifiable
+      evidence, rather than mirror internal implementation details.
+      Its watch and context must cover the inputs needed to detect violations
+      without unnecessarily watching unrelated project files.
+      Review definitions only. Do not execute the tests' business specifications.

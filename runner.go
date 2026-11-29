@@ -145,7 +145,7 @@ func (r *Runner) Plan(rules []Rule) ([]PlanItem, error) {
 
 	items := make([]PlanItem, 0, len(rules))
 	for _, rule := range rules {
-		if len(r.cfg.Only) > 0 && !r.cfg.Only[rule.ID] {
+		if !r.selected(rule, rules) {
 			continue
 		}
 		var fpOpts FingerprintOptions
@@ -155,7 +155,32 @@ func (r *Runner) Plan(rules []Rule) ([]PlanItem, error) {
 				Model: r.effectiveModel(rule),
 			}
 		}
-		fp, err := Fingerprint(r.cfg.RepoRoot, rule, fpOpts)
+		fingerprintRule := rule
+		if rule.Meta {
+			fingerprintRule.Watch = nil
+			fingerprintRule.Ignore = nil
+			abs, err := filepath.Abs(rule.Path)
+			if err != nil {
+				return nil, err
+			}
+			rel, err := filepath.Rel(r.cfg.RepoRoot, abs)
+			if err != nil {
+				return nil, err
+			}
+			fingerprintRule.Context = append(append([]string(nil), rule.Context...), filepath.ToSlash(rel))
+			for _, path := range rule.MetaFiles {
+				abs, err := filepath.Abs(path)
+				if err != nil {
+					return nil, err
+				}
+				rel, err := filepath.Rel(r.cfg.RepoRoot, abs)
+				if err != nil {
+					return nil, err
+				}
+				fingerprintRule.Watch = append(fingerprintRule.Watch, filepath.ToSlash(rel))
+			}
+		}
+		fp, err := Fingerprint(r.cfg.RepoRoot, fingerprintRule, fpOpts)
 		if err != nil {
 			return nil, fmt.Errorf("fingerprint %s: %w", rule.ID, err)
 		}
@@ -181,7 +206,7 @@ func (r *Runner) Plan(rules []Rule) ([]PlanItem, error) {
 				continue
 			}
 		}
-		if r.cfg.DiffBase != "" && !diffTouchesRule(rule, changed) {
+		if !rule.Meta && r.cfg.DiffBase != "" && !diffTouchesRule(rule, changed) {
 			item.Action = "SKIP"
 			item.Reason = fmt.Sprintf("no watched files changed vs %s", r.cfg.DiffBase)
 		}
@@ -199,6 +224,69 @@ func (r *Runner) Run(ctx context.Context, rules []Rule) (Report, error) {
 		return Report{}, err
 	}
 
+	var contracts, ordinary []PlanItem
+	for _, item := range plan {
+		if item.Rule.Meta {
+			contracts = append(contracts, item)
+		} else {
+			ordinary = append(ordinary, item)
+		}
+	}
+	metaReport, err := r.runPlan(ctx, contracts)
+	if err != nil {
+		return metaReport, err
+	}
+	if ctx.Err() != nil && metaReport.Success() && len(metaReport.Results) > 0 {
+		result := &metaReport.Results[0]
+		if result.Status == StatusSkip {
+			metaReport.Skipped--
+		} else if result.Status == StatusPass {
+			metaReport.Passed--
+		}
+		result.Status = StatusError
+		result.Summary = ctx.Err().Error()
+		result.SkipReason = ""
+		metaReport.Errors++
+	}
+	if !metaReport.Success() {
+		for i := range ordinary {
+			ordinary[i].Action = "SKIP"
+			ordinary[i].Reason = "project NL Test contract failed"
+		}
+	}
+	report, err := r.runPlan(ctx, ordinary)
+	report.Results = append(metaReport.Results, report.Results...)
+	report.Total += metaReport.Total
+	report.Passed += metaReport.Passed
+	report.Failed += metaReport.Failed
+	report.Skipped += metaReport.Skipped
+	report.Errors += metaReport.Errors
+	report.DurationMS = time.Since(start).Milliseconds()
+	sort.Slice(report.Results, func(i, j int) bool { return report.Results[i].RuleID < report.Results[j].RuleID })
+	return report, err
+}
+
+func (r *Runner) selected(rule Rule, rules []Rule) bool {
+	if len(r.cfg.Only) == 0 || r.cfg.Only[rule.ID] {
+		return true
+	}
+	if rule.Meta {
+		for _, target := range rules {
+			if target.Meta || !r.cfg.Only[target.ID] {
+				continue
+			}
+			for _, path := range rule.MetaFiles {
+				if path == target.Path {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (r *Runner) runPlan(ctx context.Context, plan []PlanItem) (Report, error) {
+	start := time.Now()
 	byID := make(map[string]int, len(plan))
 	for i, item := range plan {
 		byID[item.Rule.ID] = i
@@ -411,7 +499,7 @@ func (r *Runner) executeOne(ctx context.Context, item PlanItem, sched *scheduler
 		var filesToPackage []string
 		if preflightFiles != nil {
 			filesToPackage = preflightFiles
-		} else if rule.Box != BoxBlack && len(item.WatchedFiles) > 0 {
+		} else if (rule.Meta || rule.Box != BoxBlack) && len(item.WatchedFiles) > 0 {
 			filesToPackage = item.WatchedFiles
 		}
 
