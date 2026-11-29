@@ -515,3 +515,62 @@ func TestSchedulerLiveMidTurnOverflowRequeuesToNewGeneration(t *testing.T) {
 		t.Fatalf("expected handoff [o1.go] on retry, got %v", exec.reqs[2].CompletedFiles)
 	}
 }
+
+func TestSDKExecutorReusedHandleUpdatesOnLiveUsageCallback(t *testing.T) {
+	dir := t.TempDir()
+	mockBin := filepath.Join(dir, "pi")
+	script := `#!/bin/sh
+turn=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"get_state"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+      printf '{"id":"%s","type":"response","command":"get_state","success":true,"data":{"sessionId":"pi-s1"}}\n' "$id"
+      ;;
+    *'"type":"prompt"'*)
+      turn=$((turn + 1))
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+      printf '{"id":"%s","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}\n' "$id"
+      if [ "$turn" -eq 1 ]; then
+        printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"VERDICT: PASS"}],"usage":{"input":100,"output":20,"totalTokens":120}}}\n'
+      else
+        printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"VERDICT: PASS"}],"usage":{"input":900,"output":50,"totalTokens":950}}}\n'
+      fi
+      printf '{"type":"agent_end"}\n'
+      printf '{"type":"agent_settled"}\n'
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(mockBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	ex := SDKExecutor{DefaultAgent: "pi"}
+	var turn1Tokens, turn2Tokens int
+	resp1, err := ex.ExecuteWithSession(context.Background(), ExecRequest{
+		Agent:       "pi",
+		WorkDir:     dir,
+		Prompt:      "turn 1",
+		OnLiveUsage: func(u ContextUsage) { turn1Tokens = u.Tokens },
+	}, nil)
+	if err != nil || resp1.Verdict != StatusPass {
+		t.Fatalf("turn 1 failed: err=%v resp=%+v", err, resp1)
+	}
+	defer closePersistentSession(resp1.PersistentSession)
+
+	resp2, err := ex.ExecuteWithSession(context.Background(), ExecRequest{
+		Agent:             "pi",
+		WorkDir:           dir,
+		Prompt:            "turn 2",
+		PersistentSession: resp1.PersistentSession,
+		OnLiveUsage:       func(u ContextUsage) { turn2Tokens = u.Tokens },
+	}, nil)
+	if err != nil || resp2.Verdict != StatusPass {
+		t.Fatalf("turn 2 failed: err=%v resp=%+v", err, resp2)
+	}
+	if turn1Tokens != 120 || turn2Tokens != 950 {
+		t.Fatalf("expected turn1=120 turn2=950 via rebound OnLiveUsage, got turn1=%d turn2=%d", turn1Tokens, turn2Tokens)
+	}
+}

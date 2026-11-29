@@ -40,17 +40,19 @@ type SessionExecutor interface {
 }
 
 type turnSink struct {
-	mu        sync.Mutex
-	rawLines  []string
-	liveUsage ContextUsage
-	liveSID   string
+	mu          sync.Mutex
+	rawLines    []string
+	liveUsage   ContextUsage
+	liveSID     string
+	onLiveUsage func(ContextUsage)
 }
 
-func (s *turnSink) reset(initialSID string) {
+func (s *turnSink) reset(initialSID string, onLiveUsage func(ContextUsage)) {
 	s.mu.Lock()
 	s.rawLines = nil
 	s.liveUsage = ContextUsage{}
 	s.liveSID = initialSID
+	s.onLiveUsage = onLiveUsage
 	s.mu.Unlock()
 }
 
@@ -100,9 +102,9 @@ func (e SDKExecutor) ExecuteWithSession(ctx context.Context, req ExecRequest, on
 	if existing, ok := req.PersistentSession.(*sdkSteerableHandle); ok && existing != nil {
 		handle = existing
 		reused = true
-		handle.sink.reset(req.SessionID)
+		handle.sink.reset(req.SessionID, req.OnLiveUsage)
 	} else {
-		sink := &turnSink{liveSID: req.SessionID}
+		sink := &turnSink{liveSID: req.SessionID, onLiveUsage: req.OnLiveUsage}
 		sess, err := smsession.Open(smsdk.TurnRequest{
 			Agent:   agent,
 			Cwd:     req.WorkDir,
@@ -126,9 +128,10 @@ func (e SDKExecutor) ExecuteWithSession(ctx context.Context, req ExecRequest, on
 				if parsed, ok := parseProviderUsageJSON(agent, u, agent+".live"); ok {
 					sink.mu.Lock()
 					sink.liveUsage = parsed
+					cb := sink.onLiveUsage
 					sink.mu.Unlock()
-					if req.OnLiveUsage != nil {
-						req.OnLiveUsage(parsed)
+					if cb != nil {
+						cb(parsed)
 					}
 				}
 			},
