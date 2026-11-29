@@ -13,6 +13,7 @@ import (
 
 type agentSession struct {
 	NativeSessionID   string
+	ProcessPID        int
 	PersistentSession any
 	Generation        int
 	Usage             ContextUsage
@@ -28,6 +29,7 @@ type activeWorker struct {
 	generation           int
 	pkgIndex             int
 	retiredFromSessionID string
+	retiredFromPID       int
 	retiredFromGen       int
 	retiredReason        string
 
@@ -306,6 +308,7 @@ func (s *scheduler) launchAssignmentLocked(ctx context.Context, sr *schedRule, p
 
 	var reuse *agentSession
 	var retiredFromID string
+	var retiredFromPID int
 	var retiredFromGen int
 	var retiredReason string
 
@@ -320,33 +323,45 @@ func (s *scheduler) launchAssignmentLocked(ctx context.Context, sr *schedRule, p
 		}
 		closePersistentSession(cand.PersistentSession)
 		retiredFromID = cand.NativeSessionID
+		retiredFromPID = cand.ProcessPID
 		retiredFromGen = cand.Generation
 		if !cand.Usage.Available {
 			retiredReason = fmt.Sprintf("usage_unavailable(source=%s)", cand.Usage.Source)
 		} else {
 			retiredReason = fmt.Sprintf("context_exceeded(%d>%d,source=%s)", cand.Usage.Tokens, s.runner.cfg.ContextWindow, cand.Usage.Source)
 		}
-		fmt.Fprintf(os.Stderr, "[nl-test] rotate rule=%s old_gen=%d old_session=%s reason=%s -> spawning new generation\n",
-			sr.rule.ID, retiredFromGen, retiredFromID, retiredReason)
+		fmt.Fprintf(os.Stderr, "[nl-test] rotate ts=%s rule=%s old_gen=%d old_pid=%d old_session=%q reason=%s -> closing old process and spawning new generation\n",
+			time.Now().UTC().Format(time.RFC3339Nano), sr.rule.ID, retiredFromGen, retiredFromPID, retiredFromID, retiredReason)
 	}
 
 	var gen int
 	var sessionID string
+	var prevPID int
 	var persistentSess any
 	var handoffFiles []string
 
 	if reuse != nil {
 		gen = reuse.Generation
 		sessionID = reuse.NativeSessionID
+		prevPID = reuse.ProcessPID
 		persistentSess = reuse.PersistentSession
 	} else {
 		sr.nextGen++
 		gen = sr.nextGen
 		handoffFiles = append([]string(nil), sr.completedFiles...)
+		if retiredFromGen > 0 {
+			var pendingLabels []string
+			for _, pIdx := range sr.pending {
+				pendingLabels = append(pendingLabels, sr.packages[pIdx].Labels()...)
+			}
+			fmt.Fprintf(os.Stderr, "[nl-test] handoff ts=%s rule=%s gen=%d completed=%q pending=%q\n",
+				time.Now().UTC().Format(time.RFC3339Nano), sr.rule.ID, gen, handoffFiles, pendingLabels)
+		}
 	}
 
 	worker := newActiveWorker(gen, pkgIdx)
 	worker.retiredFromSessionID = retiredFromID
+	worker.retiredFromPID = retiredFromPID
 	worker.retiredFromGen = retiredFromGen
 	worker.retiredReason = retiredReason
 
@@ -354,8 +369,8 @@ func (s *scheduler) launchAssignmentLocked(ctx context.Context, sr *schedRule, p
 	sr.active = append(sr.active, worker)
 	s.active++
 
-	fmt.Fprintf(os.Stderr, "[nl-test] assign_start ts=%s rule=%s pkg=%d/%d gen=%d active=%d/%d reused=%v prev_session=%q handoff_completed=%d\n",
-		time.Now().UTC().Format(time.RFC3339Nano), sr.rule.ID, pkg.Index+1, len(sr.packages), gen, s.active, s.runner.cfg.Concurrency, reuse != nil, sessionID, len(handoffFiles))
+	fmt.Fprintf(os.Stderr, "[nl-test] assign_start ts=%s rule=%s pkg=%d/%d gen=%d active=%d/%d reused=%v prev_pid=%d prev_session=%q handoff_completed=%d\n",
+		time.Now().UTC().Format(time.RFC3339Nano), sr.rule.ID, pkg.Index+1, len(sr.packages), gen, s.active, s.runner.cfg.Concurrency, reuse != nil, prevPID, sessionID, len(handoffFiles))
 
 	// Send English steer to every OTHER active worker on the same test naming claimed files.
 	var steerWG sync.WaitGroup
@@ -444,9 +459,9 @@ func (s *scheduler) launchAssignmentLocked(ctx context.Context, sr *schedRule, p
 			closePersistentSession(resp.PersistentSession)
 			resp.PersistentSession = nil
 		}
-		if retiredFromID != "" {
-			fmt.Fprintf(os.Stderr, "[nl-test] rotated rule=%s old_gen=%d old_session=%s new_gen=%d new_session=%s reason=%s\n",
-				sr.rule.ID, retiredFromGen, retiredFromID, gen, resp.SessionID, retiredReason)
+		if retiredFromGen > 0 {
+			fmt.Fprintf(os.Stderr, "[nl-test] rotated ts=%s rule=%s old_gen=%d old_pid=%d old_session=%q new_gen=%d new_pid=%d new_session=%q reason=%s\n",
+				time.Now().UTC().Format(time.RFC3339Nano), sr.rule.ID, retiredFromGen, retiredFromPID, retiredFromID, gen, resp.ProcessPID, resp.SessionID, retiredReason)
 		}
 
 		s.mu.Lock()
@@ -465,6 +480,7 @@ func (s *scheduler) launchAssignmentLocked(ctx context.Context, sr *schedRule, p
 			if resp.SessionID != "" || resp.PersistentSession != nil {
 				sr.idle = append(sr.idle, &agentSession{
 					NativeSessionID:   resp.SessionID,
+					ProcessPID:        resp.ProcessPID,
 					PersistentSession: resp.PersistentSession,
 					Generation:        gen,
 					Usage:             resp.Usage,
@@ -480,8 +496,8 @@ func (s *scheduler) launchAssignmentLocked(ctx context.Context, sr *schedRule, p
 			}
 		}
 		s.active--
-		fmt.Fprintf(os.Stderr, "[nl-test] assign_end ts=%s rule=%s pkg=%d/%d gen=%d session=%q usage=%d source=%q available=%v active=%d/%d verdict=%s\n",
-			time.Now().UTC().Format(time.RFC3339Nano), sr.rule.ID, pkg.Index+1, len(sr.packages), gen, resp.SessionID, resp.Usage.Tokens, resp.Usage.Source, resp.Usage.Available, s.active, s.runner.cfg.Concurrency, resp.Verdict)
+		fmt.Fprintf(os.Stderr, "[nl-test] assign_end ts=%s rule=%s pkg=%d/%d gen=%d pid=%d session=%q usage=%d source=%q available=%v active=%d/%d verdict=%s\n",
+			time.Now().UTC().Format(time.RFC3339Nano), sr.rule.ID, pkg.Index+1, len(sr.packages), gen, resp.ProcessPID, resp.SessionID, resp.Usage.Tokens, resp.Usage.Source, resp.Usage.Available, s.active, s.runner.cfg.Concurrency, resp.Verdict)
 		s.cond.Broadcast()
 	}()
 }

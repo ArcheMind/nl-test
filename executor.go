@@ -49,6 +49,7 @@ type ExecResponse struct {
 	Evidence           []string          `json:"evidence,omitempty"`
 	Raw                string            `json:"raw,omitempty"`
 	SessionID         string           `json:"session_id,omitempty"`
+	ProcessPID        int              `json:"process_pid,omitempty"`
 	PersistentSession any              `json:"-"`
 	Usage             ContextUsage     `json:"usage,omitempty"`
 }

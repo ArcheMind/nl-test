@@ -176,6 +176,7 @@ func (e SDKExecutor) ExecuteWithSession(ctx context.Context, req ExecRequest, on
 	_ = reused
 	resp := parseVerdict(text, req.Rule.Judgment)
 	resp.SessionID = capturedSID
+	resp.ProcessPID = handle.sess.PID()
 	resp.PersistentSession = handle
 	if capturedUsage.Available {
 		resp.Usage = capturedUsage
