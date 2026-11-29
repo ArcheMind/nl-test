@@ -3,19 +3,39 @@ defaults:
   box: whitebox
   isolation: readonly
 tests:
-  - id: project-nl-test-contract
-    title: NL Tests express project interests and verifiable contracts
-    origin:
-      date: "2026-11-29"
-      ref: "Project NL Test contract"
-      quote: "Project rules apply to the project's NL Test definitions."
+  - id: nl-test-structure-and-causal-chain
+    title: NL Test paths express the stakeholder's causal chain
     spec: |
-      Review the ordinary NL Test definitions in this directory and its subdirectories.
-      Each test must serve an identifiable project interest, with directory names
-      expressing the causal chain from that interest to the tested contract.
-      Its origin must identify the requirement that justifies the test.
-      Its specification must state an observable contract and require verifiable
-      evidence, rather than mirror internal implementation details.
-      Its watch and context must cover the inputs needed to detect violations
-      without unnecessarily watching unrelated project files.
-      Review definitions only. Do not execute the tests' business specifications.
+      Every ordinary NL Test file must follow this four-level structure:
+      nl-tests/<Stakeholder>/<Interest>/<Expectation>/<test>.nltest.yaml.
+      The first level identifies the Stakeholder, the second their Interest,
+      the third their Expectation, and the fourth the test file.
+      The causal links must hold: the Interest belongs to the Stakeholder,
+      the Expectation serves that Interest, and the test checks that Expectation.
+      Meta suites themselves are exempt; this rule applies to ordinary tests.
+  - id: nl-test-stakeholder-subject
+    title: NL Tests pass the stakeholder subject check
+    spec: |
+      Every ordinary NL Test must pass the subject check: its statement must
+      express a result that its corresponding Stakeholder can perceive and judge.
+      Read the Stakeholder as the subject of the test's statement and determine
+      whether that Stakeholder can judge the result described.
+
+      Counterexample:
+      用户/易用性/配置UI能看懂用途/依赖的CLI不要暴露出来.nl-test.yaml
+      This fails because 用户 cannot judge this implementation constraint.
+      The rejection concerns the subject, not the example's filename suffix.
+
+      Positive example:
+      用户/易用性/配置UI能看懂用途/界面可见概念不应超出用户需要知道的概念.nltest.yaml
+      The user's original description is:
+      “界面上的东西，可见概念不应大于需要知道的概念”
+      The user can perceive and judge the concepts visible in the interface
+      against what they need to know.
+  - id: nl-test-watch-scan-cost
+    title: Watch scope covers necessary evidence without unrelated scanning
+    spec: |
+      Each ordinary NL Test's watch scope must cover the evidence needed to
+      judge its expectation while avoiding unrelated files that increase
+      the Agent's scanning cost. Judge relevance to the test's expectation;
+      do not impose a fixed file-count, size, or token threshold.

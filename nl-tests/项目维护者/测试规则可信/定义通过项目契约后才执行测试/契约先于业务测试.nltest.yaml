@@ -10,7 +10,15 @@ tests:
       ref: "Project meta NL Test requirement"
       quote: "项目可以指定应用于项目里的 NL Tests 的 NL Test，并提供初始模板。"
     watch:
-      - "*.go"
+      - rule.go
+      - runner.go
+      - executor.go
+      - fingerprint.go
+      - cache.go
+      - glob.go
+      - scheduler.go
+      - session_duplex.go
+      - packaging.go
       - cmd/nl-test/**
       - schema/**
       - templates/meta.nltest.yaml

@@ -6,18 +6,40 @@
 
 `nl-test` scans a directory (default `nl-tests/`) recursively for `*.yaml` and `*.yml` files (ignoring hidden directories).
 
-**Directory hierarchy encodes the causal chain from root interest to concrete test**:
+**Ordinary test hierarchy expresses a stakeholder's causal chain**:
 ```text
 nl-tests/
-  <root-interest>/
-    <intermediate-goal>/
-      <test>.nltest.yaml
+  <Stakeholder>/
+    <Interest>/
+      <Expectation>/
+        <test>.nltest.yaml
 ```
-`nl-test` automatically extracts the relative directory segments as `goal_chain` (e.g. `agent-focus -> avoid-half-baked-surface -> no-opencode`) and passes it to the agent.
+The first level identifies whose interests are protected, the second the
+Interest, the third the Expectation serving that Interest, and the fourth the
+test file that checks the Expectation. These causal links must hold.
+`meta.nltest.yaml` suites are exempt from this ordinary-test layout.
+
+The loader extracts directory segments as `goal_chain` and passes them to the
+agent. Structure, causal links, and the stakeholder subject check are reviewed
+by the project's meta tests; the loader does not impose a fixed directory depth.
+The subject check asks whether the corresponding Stakeholder can perceive and
+judge the result expressed by each ordinary test. The starter meta template
+contains the full positive and negative examples, including the user's original
+statement: “界面上的东西，可见概念不应大于需要知道的概念”.
 
 ## 2. Schema (`version: "1"`)
 
-A file defines a **Suite** with optional `defaults` and a list of `tests`:
+A file defines a **Suite** with optional `defaults` and a list of `tests`.
+Each test has an `id`, a required `box` (directly or through `defaults`), and a
+`spec` or `spec_file`, except for pure-preflight tests as described below.
+`origin` can record the requirement's date, reference, and quote.
+
+`watch`, `ignore`, and `context` are workspace-relative glob patterns.
+Omitting `watch` (without suite defaults) watches `**`. Choose a scope covering
+necessary judgment evidence without unrelated files that increase Agent scanning
+cost; the starter contract imposes no fixed file-count, size, or token threshold.
+
+Example:
 
 ```yaml
 version: "1"
@@ -67,7 +89,15 @@ tests:
     # spec_file: docs/architecture.md
 ```
 
-**Agent handoff**: When the selected action is `continue` (for either exit code), stdout must be one JSON array of workspace-relative file paths, e.g. `["internal/example.go", "source file.go"]`. The list is complete, not a watched-file sample. Use `[]` for no files; do not print logs, diffs, or source contents to stdout. Paths cannot be absolute, directories, or escape the workspace; deleted file paths are allowed for git inspection. stderr is retained separately as diagnostics and is not inserted into the agent prompt. Invalid path output is an execution error. `pass` and `fail` keep their existing exit-code behavior and accept ordinary command output.
+**Agent handoff**: When the selected action is `continue` (for either exit code), stdout must be one JSON array of workspace-relative file paths, e.g. `["internal/example.go", "source file.go"]`. The list is complete, not a watched-file sample. Use `[]` for no files; do not print logs, diffs, or source contents to stdout. Paths cannot be empty strings, absolute paths, directories, or escape the workspace; deleted file paths are allowed for git inspection. stderr is retained separately as diagnostics and is not inserted into the agent prompt. Invalid path output is an execution error. `pass` and `fail` keep their existing exit-code behavior and accept ordinary command output.
+
+A preflight with `if_exit_0: pass` and `if_nonzero: continue` can escalate to
+an agent only when the deterministic check fails. Any `continue` action still
+requires the source-file path-array output above, not a diff, source body, or
+path to a review-body artifact. The producer chooses the review scope; this
+contract does not implement incremental scope selection or a first-run baseline.
+The complete path list is passed without the watched-file sample's truncation.
+Tests without preflight retain the `watch`/`context` path flow.
 
 **Pure-preflight tests**: When `preflight` resolves both exit-0 and non-zero without `continue` (for example `if_exit_0: pass` with default `if_nonzero: fail`), `spec`/`spec_file` is optional, no AI agent is invoked (results report `agent: "preflight"`), and `--agent`/`--model` overrides do not affect the cache fingerprint.
 
@@ -126,5 +156,31 @@ tests' preflights or business specifications; they do not recursively invoke
 their normal meaning. IDs remain unique across all suites.
 
 Copy `templates/meta.nltest.yaml` into a project's `nl-tests/meta.nltest.yaml`
-and edit its criteria to express the project's rules. No meta suite means no
-contract gate. Keep meta suites inside the discovery directory passed by `--dir`.
+and edit its criteria to express the project's rules. The starter suite has
+exactly three tests: directory structure and causal chain, stakeholder subject
+check (with positive and negative examples), and watch scanning cost. It adds
+no separate origin or other generic authoring requirement beyond the protocol's
+existing field semantics. No meta suite means no contract gate. Keep meta suites
+inside the discovery directory passed by `--dir`.
+
+## 7. Authoring and CLI Workflow
+
+Run commands in the project repository root; the default discovery directory
+is `nl-tests/`.
+
+- `nl-test list` lists discovered tests.
+- `nl-test status` validates suite loading and shows `RUN` versus cached `SKIP`,
+  with matched `watch` counts. After editing, use it to check syntax and verify
+  that intended watch patterns match files.
+- `nl-test run` executes changed or uncached tests. `--concurrency 3` sets the
+  global active-agent cap and `--context-window 25000` sets the per-agent window.
+  `--only <id>` selects tests while retaining applicable meta contracts;
+  `--dry-run` simulates execution, and `--no-cache` bypasses cached passes.
+- `nl-test --help` shows the available commands and flags.
+
+Example:
+
+```sh
+nl-test status
+nl-test run --concurrency 3 --context-window 25000
+```
