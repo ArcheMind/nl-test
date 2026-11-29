@@ -73,18 +73,19 @@ func (r Report) Success() bool {
 
 // RunnerConfig configures test planning and parallel execution.
 type RunnerConfig struct {
-	RepoRoot    string
-	CachePath   string
-	Executor    Executor
-	Agent       string
-	Model       string
-	Mode        string
-	Concurrency int
-	NoCache     bool
-	DryRun      bool
-	DiffBase    string
-	Only        map[string]bool
-	Timeout     time.Duration
+	RepoRoot      string
+	CachePath     string
+	Executor      Executor
+	Agent         string
+	Model         string
+	Mode          string
+	Concurrency   int
+	ContextWindow int
+	NoCache       bool
+	DryRun        bool
+	DiffBase      string
+	Only          map[string]bool
+	Timeout       time.Duration
 }
 
 // Runner orchestrates change detection, caching, dependency DAG, and parallel execution.
@@ -107,7 +108,10 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 		cfg.CachePath = filepath.Join(absRoot, ".nl-test", "cache.json")
 	}
 	if cfg.Concurrency <= 0 {
-		cfg.Concurrency = 4
+		cfg.Concurrency = DefaultConcurrency
+	}
+	if cfg.ContextWindow <= 0 {
+		cfg.ContextWindow = DefaultContextWindow
 	}
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 3 * time.Minute
@@ -215,7 +219,19 @@ func (r *Runner) Run(ctx context.Context, rules []Rule) (Report, error) {
 		}
 	}
 
-	sem := make(chan struct{}, r.cfg.Concurrency)
+	initialReady := 0
+	for _, item := range plan {
+		if item.Action != "SKIP" && len(item.Rule.DependsOn) == 0 {
+			initialReady++
+		}
+	}
+	sched := newScheduler(r, initialReady)
+	schedDone := make(chan struct{})
+	go func() {
+		sched.runLoop(ctx)
+		close(schedDone)
+	}()
+
 	var wg sync.WaitGroup
 
 	for i, item := range plan {
@@ -274,19 +290,16 @@ func (r *Runner) Run(ctx context.Context, rules []Rule) (Report, error) {
 				}
 			}
 
+			var groupMu *sync.Mutex
 			if it.Rule.ParallelGroup != "" {
-				mu := groupLocks[it.Rule.ParallelGroup]
-				mu.Lock()
-				defer mu.Unlock()
+				groupMu = groupLocks[it.Rule.ParallelGroup]
 			}
-
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			results[idx] = r.executeOne(ctx, it)
+			results[idx] = r.executeOne(ctx, it, sched, groupMu)
 		}(i, item)
 	}
 	wg.Wait()
+	sched.stop()
+	<-schedDone
 
 	report := Report{
 		RepoRoot:   r.cfg.RepoRoot,
@@ -327,7 +340,7 @@ func (r *Runner) Run(ctx context.Context, rules []Rule) (Report, error) {
 	return report, nil
 }
 
-func (r *Runner) executeOne(ctx context.Context, item PlanItem) Result {
+func (r *Runner) executeOne(ctx context.Context, item PlanItem, sched *scheduler, groupMu *sync.Mutex) Result {
 	rule := item.Rule
 	agent := r.effectiveAgent(rule)
 	model := r.effectiveModel(rule)
@@ -348,6 +361,25 @@ func (r *Runner) executeOne(ctx context.Context, item PlanItem) Result {
 	var resp ExecResponse
 	var err error
 	var preflightDiagnostics string
+
+	hadNoDeps := len(rule.DependsOn) == 0
+	resolvedReady := false
+	resolveReadyOnce := func() {
+		if hadNoDeps && !resolvedReady {
+			resolvedReady = true
+			sched.markReadyResolved()
+		}
+	}
+	defer resolveReadyOnce()
+
+	// Resolve readiness BEFORE acquiring parallel_group lock so two initial rules
+	// in the same group never block the scheduler's ready-roster barrier, while
+	// still serializing whole-rule prep, preflight, and execution.
+	if groupMu != nil {
+		resolveReadyOnce()
+		groupMu.Lock()
+		defer groupMu.Unlock()
+	}
 
 	executeIn := func(workDir string) (ExecResponse, error) {
 		var preflightFiles []string
@@ -376,42 +408,57 @@ func (r *Runner) executeOne(ctx context.Context, item PlanItem) Result {
 			}
 		}
 
+		var filesToPackage []string
+		if preflightFiles != nil {
+			filesToPackage = preflightFiles
+		} else if rule.Box != BoxBlack && len(item.WatchedFiles) > 0 {
+			filesToPackage = item.WatchedFiles
+		}
+
+		packages, pkgErr := BuildFilePackages(workDir, filesToPackage, r.cfg.ContextWindow)
+		if pkgErr != nil {
+			return ExecResponse{Verdict: StatusError, Summary: pkgErr.Error()}, pkgErr
+		}
+
 		runs := rule.Judgment.Runs
 		if runs <= 1 || r.cfg.DryRun {
-			prompt := BuildPrompt(rule, workDir, item.WatchedFiles, item.ContextFiles, preflightFiles)
-			return r.cfg.Executor.Execute(ruleCtx, ExecRequest{
-				Rule:           rule,
-				RepoRoot:       r.cfg.RepoRoot,
-				WorkDir:        workDir,
-				WatchedFiles:   item.WatchedFiles,
-				ContextFiles:   item.ContextFiles,
-				PreflightFiles: preflightFiles,
-				Agent:          agent,
-				Model:          model,
-				Mode:           mode,
-				Prompt:         prompt,
-			})
+			if r.cfg.DryRun {
+				resolveReadyOnce()
+				prompt := BuildPrompt(rule, workDir, item.WatchedFiles, item.ContextFiles, preflightFiles)
+				return r.cfg.Executor.Execute(ruleCtx, ExecRequest{
+					Rule:           rule,
+					RepoRoot:       r.cfg.RepoRoot,
+					WorkDir:        workDir,
+					WatchedFiles:   item.WatchedFiles,
+					ContextFiles:   item.ContextFiles,
+					PreflightFiles: preflightFiles,
+					Agent:          agent,
+					Model:          model,
+					Mode:           mode,
+					Prompt:         prompt,
+				})
+			}
+			sr := newSchedRule(ruleCtx, rule, workDir, item.WatchedFiles, item.ContextFiles, preflightFiles, agent, model, mode, packages)
+			resolvedReady = true
+			resps, errs := sched.submitRule(ruleCtx, sr, hadNoDeps)
+			agg := aggregatePackageResponses(resps, errs, rule.Judgment)
+			if agg.Verdict == StatusError {
+				return agg, fmt.Errorf("%s", agg.Summary)
+			}
+			return agg, nil
 		}
 
 		attempts := make([]ExecResponse, 0, runs)
 		for k := 0; k < runs; k++ {
-			prompt := BuildPrompt(rule, workDir, item.WatchedFiles, item.ContextFiles, preflightFiles)
-			res, execErr := r.cfg.Executor.Execute(ruleCtx, ExecRequest{
-				Rule:           rule,
-				RepoRoot:       r.cfg.RepoRoot,
-				WorkDir:        workDir,
-				WatchedFiles:   item.WatchedFiles,
-				ContextFiles:   item.ContextFiles,
-				PreflightFiles: preflightFiles,
-				Agent:          agent,
-				Model:          model,
-				Mode:           mode,
-				Prompt:         prompt,
-			})
-			if execErr != nil {
-				return res, execErr
+			sr := newSchedRule(ruleCtx, rule, workDir, item.WatchedFiles, item.ContextFiles, preflightFiles, agent, model, mode, packages)
+			useNoDeps := hadNoDeps && !resolvedReady
+			resolvedReady = true
+			resps, errs := sched.submitRule(ruleCtx, sr, useNoDeps)
+			agg := aggregatePackageResponses(resps, errs, rule.Judgment)
+			if agg.Verdict == StatusError {
+				return agg, fmt.Errorf("%s", agg.Summary)
 			}
-			attempts = append(attempts, res)
+			attempts = append(attempts, agg)
 		}
 		return aggregateResponses(attempts, rule.Judgment), nil
 	}

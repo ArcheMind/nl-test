@@ -8,7 +8,7 @@ Natural-language test & rule verifier powered by coding agents, with automatic p
 - **Automatic skip when unchanged**: Computes deterministic SHA-256 fingerprints over the test specification and all `watch`ed files (plus optional `--diff-base` git diff filtering). Passing tests are cached in `.nl-test/cache.json` and skipped with zero agent cost until relevant files change.
 - **Parallel execution & worktree isolation**: Executes changed/uncached tests concurrently with a bounded worker pool, with optional per-test `isolated: true` temporary `git worktree` isolation.
 - **CI integration**: Supports `text`, `json`, `junit` (JUnit XML), and `github` (`::error` annotations + `GITHUB_STEP_SUMMARY`) output formats.
-- **SessionMan (`sm`) native**: Built-in `SMExecutor` dispatches tests through `sm agent exec` or `sm --json session continue` across `pi`, `agy`, `claude`, and `codex`.
+- **SessionMan (`sm`) native**: Built-in `SDKExecutor` dispatches tests through `github.com/ArcheMind/sessionman/sdk` and `sdk/session` across `pi`, `agy`, `claude`, and `codex`, with live mid-turn steering and context-window rotation.
 
 ## Quick Start
 
@@ -16,7 +16,7 @@ Natural-language test & rule verifier powered by coding agents, with automatic p
 go install github.com/ArcheMind/nl-test/cmd/nl-test@latest
 
 nl-test status --dir nl-tests
-nl-test run --dir nl-tests --concurrency 4
+nl-test run --dir nl-tests --concurrency 3 --context-window 25000
 nl-test run --dir nl-tests --format junit > nl-test-junit.xml
 ```
 
@@ -47,8 +47,10 @@ stdout. Send diagnostics to stderr; they are retained separately and excluded
 from the initial agent prompt.
 
 The agent receives every listed path, without the ordinary 60-file truncation,
-and reads files or Git changes as needed. This does not implement automatic
-batching or a token budget. A deterministic `pass` or `fail` preflight result does
+and is scheduled in `test x file package` units bounded by `--context-window`
+(default `25000`; package content upper bound <= 2/3 of window, distinct from
+provider-measured runtime context usage) and `--concurrency` (default `3`
+active agents globally). A deterministic `pass` or `fail` preflight result does
 not require the path-array contract. Without preflight, tests retain the existing
 `watch`/context path flow. The producer remains responsible for choosing the
 review scope; path input does not create incremental scope or a first-run

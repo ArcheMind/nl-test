@@ -22,26 +22,35 @@ type DimensionScore struct {
 
 // ExecRequest describes a single test verification task sent to an Executor.
 type ExecRequest struct {
-	Rule           Rule
-	RepoRoot       string
-	WorkDir        string
-	WatchedFiles   []string
-	ContextFiles   []string
-	PreflightFiles []string
-	Agent          string
-	Model          string
-	Mode           string
-	Prompt         string
+	Rule               Rule
+	RepoRoot           string
+	WorkDir            string
+	WatchedFiles       []string
+	ContextFiles       []string
+	PreflightFiles     []string
+	Package            *FilePackage
+	TotalPackages      int
+	CompletedFiles     []string
+	Generation         int
+	SessionID          string
+	PersistentSession  any
+	Agent              string
+	Model              string
+	Mode               string
+	Prompt             string
 }
 
 // ExecResponse is the parsed outcome of executing a test.
 type ExecResponse struct {
-	Verdict    Status           `json:"verdict"`
-	Score      *int             `json:"score,omitempty"`
-	Dimensions []DimensionScore `json:"dimensions,omitempty"`
-	Summary    string           `json:"summary"`
-	Evidence   []string         `json:"evidence,omitempty"`
-	Raw        string           `json:"raw,omitempty"`
+	Verdict            Status            `json:"verdict"`
+	Score              *int              `json:"score,omitempty"`
+	Dimensions         []DimensionScore  `json:"dimensions,omitempty"`
+	Summary            string            `json:"summary"`
+	Evidence           []string          `json:"evidence,omitempty"`
+	Raw                string            `json:"raw,omitempty"`
+	SessionID         string           `json:"session_id,omitempty"`
+	PersistentSession any              `json:"-"`
+	Usage             ContextUsage     `json:"usage,omitempty"`
 }
 
 // Executor runs a natural-language verification prompt against a workspace.
@@ -80,30 +89,34 @@ func (e SDKExecutor) Execute(ctx context.Context, req ExecRequest) (ExecResponse
 
 	var rawLines []string
 	res, err := smsdk.RunTurn(ctx, smsdk.TurnRequest{
-		Agent:  agent,
-		Cwd:    req.WorkDir,
-		Model:  req.Model,
-		Mode:   req.Mode,
-		Prompt: req.Prompt,
+		Agent:   agent,
+		Cwd:     req.WorkDir,
+		Model:   req.Model,
+		Mode:    req.Mode,
+		Session: req.SessionID,
+		Prompt:  req.Prompt,
 		OnLine: func(line string) {
 			rawLines = append(rawLines, line)
 		},
 	})
 	raw := strings.Join(rawLines, "\n")
 	if err != nil {
-		return ExecResponse{Verdict: StatusError, Summary: err.Error(), Raw: raw}, err
+		return ExecResponse{Verdict: StatusError, Summary: err.Error(), Raw: raw, SessionID: res.SessionID}, err
 	}
 	if res.Cancelled {
-		return ExecResponse{Verdict: StatusError, Summary: "agent turn cancelled", Raw: raw}, fmt.Errorf("%s turn cancelled", agent)
+		return ExecResponse{Verdict: StatusError, Summary: "agent turn cancelled", Raw: raw, SessionID: res.SessionID}, fmt.Errorf("%s turn cancelled", agent)
 	}
 	if res.Failure != "" {
-		return ExecResponse{Verdict: StatusError, Summary: res.Failure, Raw: raw}, fmt.Errorf("%s turn failed: %s", agent, res.Failure)
+		return ExecResponse{Verdict: StatusError, Summary: res.Failure, Raw: raw, SessionID: res.SessionID}, fmt.Errorf("%s turn failed: %s", agent, res.Failure)
 	}
 	text := strings.TrimSpace(res.Text)
 	if text == "" {
 		text = extractTextFromOutput(raw)
 	}
-	return parseVerdict(text, req.Rule.Judgment), nil
+	resp := parseVerdict(text, req.Rule.Judgment)
+	resp.SessionID = res.SessionID
+	resp.Usage = resolveNativeContextUsage(agent, rawLines, res.Usage)
+	return resp, nil
 }
 
 // SMExecutor invokes SessionMan (`sm`) to run an agent non-interactively.
@@ -131,6 +144,12 @@ func (e SMExecutor) Execute(ctx context.Context, req ExecRequest) (ExecResponse,
 		return e.execAgentExec(ctx, bin, agent, req)
 	}
 	return e.execSessionContinue(ctx, bin, agent, req)
+}
+
+// ExecuteWithSession runs the turn over `sm` without live duplex steer.
+// Prefer SDKExecutor (default) which uses sessionman/sdk.OpenSession for live Steer.
+func (e SMExecutor) ExecuteWithSession(ctx context.Context, req ExecRequest, _ func(SteerableSession)) (ExecResponse, error) {
+	return e.Execute(ctx, req)
 }
 
 func (e SMExecutor) execAgentExec(ctx context.Context, bin, agent string, req ExecRequest) (ExecResponse, error) {
@@ -231,6 +250,24 @@ func (DryRunExecutor) Execute(_ context.Context, req ExecRequest) (ExecResponse,
 
 // BuildPrompt formats the natural-language specification and context for the agent.
 func BuildPrompt(rule Rule, workDir string, watchedFiles, contextFiles []string, preflightFiles []string) string {
+	return BuildPackagePrompt(ExecRequest{
+		Rule:           rule,
+		WorkDir:        workDir,
+		WatchedFiles:   watchedFiles,
+		ContextFiles:   contextFiles,
+		PreflightFiles: preflightFiles,
+	})
+}
+
+// BuildPackagePrompt formats the verification prompt for a specific file package,
+// including any English handoff of completed/scanned files from prior generations.
+func BuildPackagePrompt(req ExecRequest) string {
+	rule := req.Rule
+	workDir := req.WorkDir
+	watchedFiles := req.WatchedFiles
+	contextFiles := req.ContextFiles
+	preflightFiles := req.PreflightFiles
+
 	var b strings.Builder
 	b.WriteString("You are verifying a project test/rule in a repository.\n")
 	b.WriteString("Inspect the repository in the workspace and verify the specification below.\n")
@@ -243,6 +280,12 @@ func BuildPrompt(rule Rule, workDir string, watchedFiles, contextFiles []string,
 	fmt.Fprintf(&b, "Workspace: %s\n", workDir)
 	fmt.Fprintf(&b, "Box: %s\n", rule.Box)
 	fmt.Fprintf(&b, "Isolation: %s\n", rule.Isolation)
+	if req.Generation > 0 {
+		fmt.Fprintf(&b, "Agent Generation: %d\n", req.Generation)
+	}
+	if req.Package != nil && req.TotalPackages > 0 {
+		fmt.Fprintf(&b, "Assigned Package: %d of %d (estimated content tokens: %d)\n", req.Package.Index+1, req.TotalPackages, req.Package.EstimatedContentTokens)
+	}
 	if rule.Box == BoxBlack {
 		b.WriteString("Approach: BLACK-BOX — verify behavior via CLI commands, outputs, docs, and preflight results; do NOT inspect internal source files.\n")
 	} else if rule.Box == BoxWhite {
@@ -271,24 +314,52 @@ func BuildPrompt(rule Rule, workDir string, watchedFiles, contextFiles []string,
 			fmt.Fprintf(&b, "- %s\n", f)
 		}
 	}
-	if rule.Box != BoxBlack && len(watchedFiles) > 0 {
-		limit := len(watchedFiles)
-		if limit > 60 {
-			limit = 60
+
+	if req.Package != nil && len(req.Package.Slices) > 0 {
+		b.WriteString("\n## Assigned File Package\nVerify the specification against these assigned workspace-relative files/segments (and follow necessary call chains). Do not duplicate work on files claimed by other active workers.\n")
+		for _, sl := range req.Package.Slices {
+			if sl.IsWholeFile() {
+				encoded, _ := json.Marshal(sl.Path)
+				fmt.Fprintf(&b, "- %s\n", encoded)
+			} else {
+				encoded, _ := json.Marshal(sl.Path)
+				fmt.Fprintf(&b, "- %s (lines %d-%d)\n", encoded, sl.StartLine, sl.EndLine)
+			}
 		}
-		b.WriteString("Watched files (sample):\n")
-		for _, f := range watchedFiles[:limit] {
-			fmt.Fprintf(&b, "- %s\n", f)
+		if len(req.CompletedFiles) > 0 || req.Generation > 1 {
+			b.WriteString("\n## Handoff Summary (Prior Generation)\n")
+			b.WriteString("You are a fresh agent generation continuing verification for this test after context rotation.\n")
+			if len(req.CompletedFiles) > 0 {
+				b.WriteString("Already completed/scanned files in prior turns:\n")
+				for _, cf := range req.CompletedFiles {
+					encoded, _ := json.Marshal(cf)
+					fmt.Fprintf(&b, "- %s\n", encoded)
+				}
+			} else {
+				b.WriteString("Already completed/scanned files in prior turns: (none yet)\n")
+			}
+			b.WriteString("Focus on the newly assigned file package above; do not re-scan completed files unless needed for call-chain context.\n")
 		}
-		if len(watchedFiles) > limit {
-			fmt.Fprintf(&b, "- ... (%d more)\n", len(watchedFiles)-limit)
+	} else {
+		if rule.Box != BoxBlack && len(watchedFiles) > 0 {
+			limit := len(watchedFiles)
+			if limit > 60 {
+				limit = 60
+			}
+			b.WriteString("Watched files (sample):\n")
+			for _, f := range watchedFiles[:limit] {
+				fmt.Fprintf(&b, "- %s\n", f)
+			}
+			if len(watchedFiles) > limit {
+				fmt.Fprintf(&b, "- ... (%d more)\n", len(watchedFiles)-limit)
+			}
 		}
-	}
-	if preflightFiles != nil {
-		b.WriteString("\n## Preflight Review Files\nComplete list of workspace-relative paths (JSON strings; not a sample). Read these files as needed and follow necessary call chains. For deleted files, inspect their changes in git.\n")
-		for _, path := range preflightFiles {
-			encoded, _ := json.Marshal(path)
-			fmt.Fprintf(&b, "- %s\n", encoded)
+		if preflightFiles != nil {
+			b.WriteString("\n## Preflight Review Files\nComplete list of workspace-relative paths (JSON strings; not a sample). Read these files as needed and follow necessary call chains. For deleted files, inspect their changes in git.\n")
+			for _, path := range preflightFiles {
+				encoded, _ := json.Marshal(path)
+				fmt.Fprintf(&b, "- %s\n", encoded)
+			}
 		}
 	}
 

@@ -80,10 +80,15 @@ Before running `preflight` or invoking an agent, `nl-test` computes a determinis
 
 If `.nl-test/cache.json` records a `PASS` for the exact same fingerprint (and `--diff-base` does not indicate otherwise), the test is **SKIPPED** with zero agent cost.
 
-## 4. Parallelism, Dependencies & Isolation
+## 4. Parallelism, Packaging, Dependencies & Isolation
 
-- **Parallelism**: Independent tests execute concurrently up to `--concurrency` workers.
-- **`parallel_group`**: Tests sharing the same non-empty `parallel_group` are serialized with a group mutex.
+- **Global active-agent cap (`--concurrency`, default `3`)**: Limits total active agent turns across all tests and file packages.
+- **File packaging & context window (`--context-window`, default `25000`)**:
+  - Minimum schedulable unit is `test x file package`, with a conservative byte-based content upper bound (`1 byte = 1 token`) <= `2/3` of `--context-window` (distinct from provider-measured runtime context usage). Oversize files are split into bounded line segments, and a file is marked completed only after all its segments finish.
+  - Different tests are prioritized over extra packages of the same test; idle same-test sessions are reused when provider-measured context usage is within `--context-window`; spare slots run parallel packages of a large test.
+  - Every same-test package assignment sends an English live steer to other active workers on that test naming the newly claimed files/segments.
+  - When provider-measured context usage exceeds `--context-window` (or is unavailable), the session rotates to a fresh agent generation with an English handoff of completed/scanned files.
+- **`parallel_group`**: Tests sharing the same non-empty `parallel_group` are serialized across rules.
 - **`depends_on`**: A test waits for its dependencies; if any dependency `FAIL`s or `ERROR`s, the dependent test is skipped.
 - **Isolation**:
   - `readonly` (default): runs directly in the repository root.
