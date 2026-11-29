@@ -157,6 +157,7 @@ func (e SDKExecutor) ExecuteWithSession(ctx context.Context, req ExecRequest, on
 	})
 
 	raw, capturedLines, capturedUsage, capturedSID := handle.sink.snapshot()
+	procPID := handle.sess.PID()
 
 	if res.SessionID != "" {
 		capturedSID = res.SessionID
@@ -164,15 +165,15 @@ func (e SDKExecutor) ExecuteWithSession(ctx context.Context, req ExecRequest, on
 
 	if err != nil {
 		_ = handle.Close()
-		return ExecResponse{Verdict: StatusError, Summary: err.Error(), Raw: raw, SessionID: capturedSID}, err
+		return ExecResponse{Verdict: StatusError, Summary: err.Error(), Raw: raw, SessionID: capturedSID, ProcessPID: procPID}, err
 	}
 	if res.Cancelled {
 		_ = handle.Close()
-		return ExecResponse{Verdict: StatusError, Summary: "agent turn cancelled", Raw: raw, SessionID: capturedSID}, fmt.Errorf("%s turn cancelled", agent)
+		return ExecResponse{Verdict: StatusError, Summary: "agent turn cancelled", Raw: raw, SessionID: capturedSID, ProcessPID: procPID}, fmt.Errorf("%s turn cancelled", agent)
 	}
 	if res.Failure != "" {
 		_ = handle.Close()
-		return ExecResponse{Verdict: StatusError, Summary: res.Failure, Raw: raw, SessionID: capturedSID}, fmt.Errorf("%s turn failed: %s", agent, res.Failure)
+		return ExecResponse{Verdict: StatusError, Summary: res.Failure, Raw: raw, SessionID: capturedSID, ProcessPID: procPID}, fmt.Errorf("%s turn failed: %s", agent, res.Failure)
 	}
 
 	text := strings.TrimSpace(res.Text)
@@ -182,7 +183,7 @@ func (e SDKExecutor) ExecuteWithSession(ctx context.Context, req ExecRequest, on
 	_ = reused
 	resp := parseVerdict(text, req.Rule.Judgment)
 	resp.SessionID = capturedSID
-	resp.ProcessPID = handle.sess.PID()
+	resp.ProcessPID = procPID
 	resp.PersistentSession = handle
 	if capturedUsage.Available {
 		resp.Usage = capturedUsage

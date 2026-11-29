@@ -574,3 +574,102 @@ done
 		t.Fatalf("expected turn1=120 turn2=950 via rebound OnLiveUsage, got turn1=%d turn2=%d", turn1Tokens, turn2Tokens)
 	}
 }
+
+func TestSchedulerLiveOverflowForcesFreshGenOverIdle(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"f1.go", "f2.go"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(strings.Repeat("a\n", 75)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var calls int
+	exec := &mockSchedulerExec{
+		onReq: func(req ExecRequest, _ *mockSteerable) (ExecResponse, error) {
+			calls++
+			switch calls {
+			case 1:
+				// Pkg 1 finishes under window -> leaves an idle session in sr.idle!
+				return ExecResponse{
+					Verdict:   StatusPass,
+					Summary:   "f1 ok",
+					SessionID: "idle-gen1",
+					Usage:     ContextUsage{Tokens: 150, Available: true, Source: "mock.live"},
+				}, nil
+			case 2:
+				// Pkg 2 reuses idle-gen1 and overflows live -> must requeue with pkgForceFresh!
+				if req.OnLiveUsage != nil {
+					req.OnLiveUsage(ContextUsage{Tokens: 450, Available: true, Source: "mock.live"})
+				}
+				return ExecResponse{Verdict: StatusError, Summary: "overflow", ProcessPID: 2001}, context.Canceled
+			default:
+				// Even if another idle session existed, retry MUST use a fresh generation (SessionID == "").
+				return ExecResponse{
+					Verdict:   StatusPass,
+					Summary:   "f2 ok",
+					SessionID: "fresh-gen2",
+					Usage:     ContextUsage{Tokens: 120, Available: true, Source: "mock.live"},
+				}, nil
+			}
+		},
+	}
+
+	runner, err := NewRunner(RunnerConfig{
+		RepoRoot:      dir,
+		Executor:      exec,
+		Concurrency:   1,
+		ContextWindow: 300,
+		NoCache:       true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := runner.Run(context.Background(), []Rule{
+		{ID: "force-fresh", Title: "ForceFresh", Box: BoxWhite, Isolation: IsolationReadOnly, Watch: []string{"f*.go"}, Body: "check"},
+	})
+	if err != nil || !report.Success() {
+		t.Fatalf("expected success, got err=%v report=%+v", err, report)
+	}
+	if exec.reqs[2].Generation != 2 || exec.reqs[2].SessionID != "" {
+		t.Fatalf("expected forced fresh generation 2 with empty SessionID, got gen=%d session=%q", exec.reqs[2].Generation, exec.reqs[2].SessionID)
+	}
+}
+
+func TestSchedulerParentCancelWithLiveOverflowAlwaysErrors(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "p.go"), []byte("package p\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	exec := &mockSchedulerExec{
+		onReq: func(req ExecRequest, _ *mockSteerable) (ExecResponse, error) {
+			if req.OnLiveUsage != nil {
+				req.OnLiveUsage(ContextUsage{Tokens: 999, Available: true, Source: "mock.live"})
+			}
+			cancel()
+			// Even if executor returns PASS late after parent cancel + liveOverflow, must be ERROR!
+			return ExecResponse{Verdict: StatusPass, Summary: "late pass"}, nil
+		},
+	}
+
+	runner, err := NewRunner(RunnerConfig{
+		RepoRoot:      dir,
+		Executor:      exec,
+		Concurrency:   1,
+		ContextWindow: 300,
+		NoCache:       true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := runner.Run(ctx, []Rule{
+		{ID: "parent-cancel-overflow", Title: "ParentCancel", Box: BoxWhite, Isolation: IsolationReadOnly, Watch: []string{"p.go"}, Body: "check"},
+	})
+	if err != nil {
+		t.Fatalf("Run error: %v", err)
+	}
+	if report.Success() || report.Errors != 1 || report.Passed != 0 {
+		t.Fatalf("expected ERROR and no PASS when parent cancelled alongside liveOverflow, got %+v", report)
+	}
+}
