@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 type agentSession struct {
@@ -353,6 +354,9 @@ func (s *scheduler) launchAssignmentLocked(ctx context.Context, sr *schedRule, p
 	sr.active = append(sr.active, worker)
 	s.active++
 
+	fmt.Fprintf(os.Stderr, "[nl-test] assign_start ts=%s rule=%s pkg=%d/%d gen=%d active=%d/%d reused=%v prev_session=%q handoff_completed=%d\n",
+		time.Now().UTC().Format(time.RFC3339Nano), sr.rule.ID, pkg.Index+1, len(sr.packages), gen, s.active, s.runner.cfg.Concurrency, reuse != nil, sessionID, len(handoffFiles))
+
 	// Send English steer to every OTHER active worker on the same test naming claimed files.
 	var steerWG sync.WaitGroup
 	var steerMu sync.Mutex
@@ -368,8 +372,8 @@ func (s *scheduler) launchAssignmentLocked(ctx context.Context, sr *schedRule, p
 			go func(target *activeWorker, targetPkg int) {
 				defer steerWG.Done()
 				res := target.sendSteer(ctx, steerMsg)
-				fmt.Fprintf(os.Stderr, "[nl-test] steer rule=%s from_pkg=%d to_pkg=%d delivered=%v disposition=%s err=%q files=%q\n",
-					sr.rule.ID, pkg.Index+1, targetPkg+1, res.Delivered, res.Disposition, res.Error, claimed)
+				fmt.Fprintf(os.Stderr, "[nl-test] steer ts=%s rule=%s from_pkg=%d to_pkg=%d delivered=%v disposition=%s err=%q files=%q\n",
+					time.Now().UTC().Format(time.RFC3339Nano), sr.rule.ID, pkg.Index+1, targetPkg+1, res.Delivered, res.Disposition, res.Error, claimed)
 				if !res.Delivered && res.Disposition != "idle" && ctx.Err() == nil && (sr.ctx == nil || sr.ctx.Err() == nil) {
 					steerMu.Lock()
 					steerErrs = append(steerErrs, fmt.Sprintf("steer to pkg %d failed (disposition=%s err=%s)", targetPkg+1, res.Disposition, res.Error))
@@ -476,6 +480,8 @@ func (s *scheduler) launchAssignmentLocked(ctx context.Context, sr *schedRule, p
 			}
 		}
 		s.active--
+		fmt.Fprintf(os.Stderr, "[nl-test] assign_end ts=%s rule=%s pkg=%d/%d gen=%d session=%q usage=%d source=%q available=%v active=%d/%d verdict=%s\n",
+			time.Now().UTC().Format(time.RFC3339Nano), sr.rule.ID, pkg.Index+1, len(sr.packages), gen, resp.SessionID, resp.Usage.Tokens, resp.Usage.Source, resp.Usage.Available, s.active, s.runner.cfg.Concurrency, resp.Verdict)
 		s.cond.Broadcast()
 	}()
 }

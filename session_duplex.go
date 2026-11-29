@@ -173,12 +173,10 @@ func (e SDKExecutor) ExecuteWithSession(ctx context.Context, req ExecRequest, on
 	if text == "" {
 		text = extractTextFromOutput(raw)
 	}
+	_ = reused
 	resp := parseVerdict(text, req.Rule.Judgment)
 	resp.SessionID = capturedSID
 	resp.PersistentSession = handle
-	if !reused && capturedSID == "" {
-		resp.SessionID = fmt.Sprintf("%s-gen%d", agent, req.Generation)
-	}
 	if capturedUsage.Available {
 		resp.Usage = capturedUsage
 	} else {
