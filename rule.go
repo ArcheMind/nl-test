@@ -1,10 +1,12 @@
 package nltest
 
 import (
+	"bytes"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -64,6 +66,9 @@ func (p *Preflight) UnmarshalYAML(value *yaml.Node) error {
 		p.IfNonZero = PreflightFail
 		return nil
 	}
+	if err := checkKnownKeys(value, "preflight", "run", "if_exit_0", "if_nonzero"); err != nil {
+		return err
+	}
 	type rawPreflight Preflight
 	var raw rawPreflight
 	if err := value.Decode(&raw); err != nil {
@@ -75,6 +80,21 @@ func (p *Preflight) UnmarshalYAML(value *yaml.Node) error {
 	}
 	if p.IfNonZero == "" {
 		p.IfNonZero = PreflightFail
+	}
+	return nil
+}
+
+// checkKnownKeys keeps custom unmarshalers strict: yaml.v3's Node.Decode
+// does not inherit the decoder's KnownFields setting.
+func checkKnownKeys(value *yaml.Node, kind string, allowed ...string) error {
+	if value.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(value.Content); i += 2 {
+		key := value.Content[i].Value
+		if !slices.Contains(allowed, key) {
+			return fmt.Errorf("line %d: field %s not found in type %s", value.Content[i].Line, key, kind)
+		}
 	}
 	return nil
 }
@@ -99,6 +119,9 @@ func (o *Origin) UnmarshalYAML(value *yaml.Node) error {
 	if value.Kind == yaml.ScalarNode {
 		o.Quote = strings.TrimSpace(value.Value)
 		return nil
+	}
+	if err := checkKnownKeys(value, "origin", "date", "ref", "quote"); err != nil {
+		return err
 	}
 	type rawOrigin Origin
 	var raw rawOrigin
@@ -258,7 +281,9 @@ func ParseSuiteFile(path string) ([]Rule, error) {
 		return nil, fmt.Errorf("read suite %s: %w", path, err)
 	}
 	var suite Suite
-	if err := yaml.Unmarshal(data, &suite); err != nil {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&suite); err != nil {
 		return nil, fmt.Errorf("parse YAML suite %s: %w", path, err)
 	}
 	if suite.Version != "" && suite.Version != ProtocolVersion {

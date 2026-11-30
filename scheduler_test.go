@@ -31,6 +31,7 @@ type mockSessionExec struct {
 	calls     map[string]int
 	steers    map[string][]string
 	hold      time.Duration
+	preStart  []int
 	onReq     func(ctx context.Context, req ExecRequest) (ExecResponse, error)
 }
 
@@ -56,6 +57,9 @@ func (m *mockSessionExec) ExecuteWithSession(ctx context.Context, req ExecReques
 	}()
 
 	sess := &mockSteerable{exec: m, ruleID: req.Rule.ID}
+	for _, tokens := range m.preStart {
+		req.OnLiveUsage(ContextUsage{Tokens: tokens, Available: true, Source: "mock.prestart"})
+	}
 	if onStart != nil {
 		onStart(sess)
 	}
@@ -123,6 +127,28 @@ func TestCompactSteerSentOnCrossingOnly(t *testing.T) {
 	}
 	if exec.calls["compact"] != 1 {
 		t.Fatalf("crossing must not retire or restart the session, calls=%d", exec.calls["compact"])
+	}
+}
+
+func TestCompactSteerDeferredUntilSessionRegisters(t *testing.T) {
+	exec := &mockSessionExec{
+		preStart: []int{400, 500},
+		onReq: func(_ context.Context, req ExecRequest) (ExecResponse, error) {
+			req.OnLiveUsage(ContextUsage{Tokens: 450, Available: true, Source: "mock"})
+			return ExecResponse{Verdict: StatusPass, Summary: "ok"}, nil
+		},
+	}
+	runner, err := NewRunner(RunnerConfig{RepoRoot: t.TempDir(), Executor: exec, ContextWindow: 300})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := runner.Run(context.Background(), []Rule{agentRule("early")})
+	if err != nil || !report.Success() {
+		t.Fatalf("err=%v report=%+v", err, report)
+	}
+	steers := exec.steers["early"]
+	if len(steers) != 1 || !strings.Contains(steers[0], "about 400 tokens") {
+		t.Fatalf("expected exactly one deferred steer for the pre-registration crossing, got %v", steers)
 	}
 }
 

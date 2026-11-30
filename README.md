@@ -43,7 +43,7 @@ The command runs via `sh -c` in the workspace with these environment variables:
 
 - `NLTEST_DIFF_FILE`: path to the working-tree diff (including untracked files)
   against `--diff-base`; empty on a full run.
-- `NLTEST_STATE_IN`: this test's previous state, `.nl-test/state/<test-id>`
+- `NLTEST_STATE_IN`: this test's previous state, `.nl-test/state/<sha256-hex of test id>`
   (may not exist).
 - `NLTEST_STATE_OUT`: where the preflight may write new state. nl-test moves it
   into place only when the test ends `PASS` or `SKIP`, never parses it, and

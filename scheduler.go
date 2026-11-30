@@ -58,21 +58,11 @@ func (r *Runner) runAgent(ctx context.Context, req ExecRequest) (ExecResponse, e
 	var (
 		sessMu  sync.Mutex
 		session SteerableSession
+		pending *ContextUsage // crossing seen before the session registered
 		steers  sync.WaitGroup
 	)
-	nudge := &compactNudge{threshold: r.cfg.ContextWindow}
-	req.OnLiveUsage = func(u ContextUsage) {
-		if !nudge.observe(u) {
-			return
-		}
+	steer := func(s SteerableSession, u ContextUsage) {
 		msg := fmt.Sprintf(compactSteerFormat, u.Tokens, r.cfg.ContextWindow)
-		sessMu.Lock()
-		s := session
-		sessMu.Unlock()
-		if s == nil {
-			logf("compact_steer rule=%s tokens=%d source=%q skipped=no_steerable_session", req.Rule.ID, u.Tokens, u.Source)
-			return
-		}
 		steers.Add(1)
 		go func() {
 			defer steers.Done()
@@ -81,17 +71,40 @@ func (r *Runner) runAgent(ctx context.Context, req ExecRequest) (ExecResponse, e
 				req.Rule.ID, u.Tokens, u.Source, msg, res.Delivered, res.Disposition, res.Error)
 		}()
 	}
+	nudge := &compactNudge{threshold: r.cfg.ContextWindow}
+	req.OnLiveUsage = func(u ContextUsage) {
+		if !nudge.observe(u) {
+			return
+		}
+		sessMu.Lock()
+		s := session
+		if s == nil {
+			pending = &u
+		}
+		sessMu.Unlock()
+		if s == nil {
+			logf("compact_steer rule=%s tokens=%d source=%q deferred=no_session_yet", req.Rule.ID, u.Tokens, u.Source)
+			return
+		}
+		steer(s, u)
+	}
+	register := func(s SteerableSession) {
+		sessMu.Lock()
+		session = s
+		p := pending
+		pending = nil
+		sessMu.Unlock()
+		if p != nil {
+			steer(s, *p)
+		}
+	}
 	req.Prompt = BuildPrompt(req)
 
 	logf("agent_start rule=%s agent=%s model=%q", req.Rule.ID, req.Agent, req.Model)
 	var resp ExecResponse
 	var err error
 	if se, ok := r.cfg.Executor.(SessionExecutor); ok {
-		resp, err = se.ExecuteWithSession(ctx, req, func(s SteerableSession) {
-			sessMu.Lock()
-			session = s
-			sessMu.Unlock()
-		})
+		resp, err = se.ExecuteWithSession(ctx, req, register)
 	} else {
 		resp, err = r.cfg.Executor.Execute(ctx, req)
 	}

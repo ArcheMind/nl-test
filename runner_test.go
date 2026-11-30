@@ -348,8 +348,9 @@ func TestPreflightEnvSkipStdoutAndState(t *testing.T) {
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	statePath := func(id string) string { return (&Runner{cfg: RunnerConfig{RepoRoot: repo}}).statePaths(id).in }
 	for id, content := range map[string]string{"fwd": "v1", "agent-fail": "old", "pre-fail": "old"} {
-		if err := os.WriteFile(filepath.Join(stateDir, id), []byte(content), 0o644); err != nil {
+		if err := os.WriteFile(statePath(id), []byte(content), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -384,19 +385,19 @@ func TestPreflightEnvSkipStdoutAndState(t *testing.T) {
 	}
 
 	prompt := exec.prompts["fwd"]
-	wantOut := "diff=[]\nin=" + filepath.Join(stateDir, "fwd") + "\nprev=v1\n"
+	wantOut := "diff=[]\nin=" + statePath("fwd") + "\nprev=v1\n"
 	if !strings.Contains(prompt, "## Preflight Output") || !strings.Contains(prompt, wantOut) {
 		t.Fatalf("preflight stdout not forwarded verbatim; prompt:\n%s", prompt)
 	}
 
 	for id, want := range map[string]string{"fwd": "v2", "skip": "s", "agent-fail": "old", "pre-fail": "old"} {
-		got, err := os.ReadFile(filepath.Join(stateDir, id))
+		got, err := os.ReadFile(statePath(id))
 		if err != nil || string(got) != want {
 			t.Errorf("state %s = %q (err=%v), want %q", id, got, err, want)
 		}
-		if _, err := os.Stat(filepath.Join(stateDir, id+".next")); !os.IsNotExist(err) {
-			t.Errorf("state %s: NLTEST_STATE_OUT left behind (err=%v)", id, err)
-		}
+	}
+	if entries, _ := os.ReadDir(stateDir); len(entries) != 4 {
+		t.Errorf("NLTEST_STATE_OUT dirs left behind: %d entries", len(entries))
 	}
 }
 
@@ -481,5 +482,54 @@ tests:
 `)
 	if _, err := ParseSuiteFile(bad); err == nil {
 		t.Fatal("expected error for unknown preflight action")
+	}
+}
+
+func TestStatePathsAreDistinctPerID(t *testing.T) {
+	repo := t.TempDir()
+	ids := []string{"a/b", "a-b", "foo", "foo.next", "..", "."}
+	var rules []Rule
+	for i, id := range ids {
+		rules = append(rules, preflightRule(id, fmt.Sprintf(`cat "$NLTEST_STATE_IN" 2>/dev/null; printf '%d' > "$NLTEST_STATE_OUT"`, i), PreflightPass, PreflightFail))
+	}
+	runner, err := NewRunner(RunnerConfig{RepoRoot: repo, Executor: &spyExecutor{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for round := 0; round < 2; round++ {
+		report, err := runner.Run(context.Background(), rules)
+		if err != nil || !report.Success() {
+			t.Fatalf("round %d: err=%v report=%+v", round, err, report)
+		}
+	}
+	stateDir := filepath.Join(repo, ".nl-test", "state")
+	for i, id := range ids {
+		path := runner.statePaths(id).in
+		if filepath.Dir(path) != stateDir {
+			t.Fatalf("state for %q escaped the state dir: %s", id, path)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != fmt.Sprint(i) {
+			t.Errorf("state for %q = %q (err=%v), want %d", id, got, err, i)
+		}
+	}
+	entries, _ := os.ReadDir(stateDir)
+	if len(entries) != len(ids) {
+		t.Fatalf("expected %d state files and no leftover out dirs, got %d", len(ids), len(entries))
+	}
+}
+
+func TestSuiteRejectsUnknownFields(t *testing.T) {
+	dir := t.TempDir()
+	for name, body := range map[string]string{
+		"top":       "version: \"1\"\ndefaults:\n  box: blackbox\n  watch: [\"**\"]\ntests:\n  - id: x\n    spec: s\n",
+		"rule":      "version: \"1\"\ndefaults:\n  box: blackbox\ntests:\n  - id: x\n    ignore: [a]\n    spec: s\n",
+		"preflight": "version: \"1\"\ndefaults:\n  box: blackbox\ntests:\n  - id: x\n    spec: s\n    preflight:\n      run: \"true\"\n      if_exit0: pass\n",
+		"origin":    "version: \"1\"\ndefaults:\n  box: blackbox\ntests:\n  - id: x\n    spec: s\n    origin:\n      quot: q\n",
+	} {
+		p := writeSuiteFile(t, dir, name+".nltest.yaml", body)
+		if _, err := ParseSuiteFile(p); err == nil {
+			t.Errorf("%s: expected unknown-field error", name)
+		}
 	}
 }

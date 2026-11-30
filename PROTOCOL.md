@@ -33,6 +33,7 @@ A file defines a **Suite** with optional `defaults` and a list of `tests`.
 Each test has an `id`, a required `box` (directly or through `defaults`), and a
 `spec` or `spec_file`, except for pure-preflight tests as described below.
 `origin` can record the requirement's date, reference, and quote.
+Unknown fields anywhere in a suite are load errors.
 
 `context` lists workspace-relative glob patterns for files the agent should
 read first. Beyond that, the agent decides what to inspect; a preflight can
@@ -104,8 +105,8 @@ The preflight receives three environment variables:
 | Variable | Meaning |
 | --- | --- |
 | `NLTEST_DIFF_FILE` | Path to a file holding `git diff` of the working tree (staged, unstaged, and untracked files, excluding `.nl-test/`) against the `--diff-base` revision. Empty on a full run (no `--diff-base`). The file is deleted when the run ends. |
-| `NLTEST_STATE_IN` | Path to this test's previous state, `.nl-test/state/<test-id>` under the repository root. It may not exist. |
-| `NLTEST_STATE_OUT` | Path where the preflight may write new state. nl-test never parses it. |
+| `NLTEST_STATE_IN` | Path to this test's previous state, `.nl-test/state/<sha256-hex of the test id>` under the repository root. It may not exist. |
+| `NLTEST_STATE_OUT` | Path in a fresh private directory where the preflight may write new state; nl-test renames it atomically into place and never parses it. |
 
 State persistence: after the test finishes, if its status is `PASS` or `SKIP`
 and `NLTEST_STATE_OUT` exists, nl-test moves it to `NLTEST_STATE_IN`. On `FAIL`

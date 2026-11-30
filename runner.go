@@ -3,6 +3,8 @@ package nltest
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"os/exec"
@@ -306,7 +308,7 @@ func (r *Runner) executeOne(ctx context.Context, rule Rule, groupMu *sync.Mutex)
 	executeIn := func(workDir string) (ExecResponse, error) {
 		var preflightStdout string
 		if rule.Preflight != nil && !r.cfg.DryRun {
-			action, out, preErr := r.runPreflight(ruleCtx, workDir, rule, state)
+			action, out, preErr := r.runPreflight(ruleCtx, workDir, rule, &state)
 			preflightDiagnostics = out.Stderr
 			if preErr != nil {
 				resultAgent = "preflight"
@@ -401,11 +403,9 @@ func (r *Runner) executeOne(ctx context.Context, rule Rule, groupMu *sync.Mutex)
 			summary = err.Error()
 		}
 	}
-	if rule.Preflight != nil && !r.cfg.DryRun {
-		if stateErr := state.settle(status); stateErr != nil {
-			status = StatusError
-			summary = stateErr.Error()
-		}
+	if stateErr := state.settle(status); stateErr != nil {
+		status = StatusError
+		summary = stateErr.Error()
 	}
 	elapsed := time.Since(start)
 	result := Result{
@@ -452,23 +452,42 @@ const (
 )
 
 type statePaths struct {
-	in  string
-	out string
+	in     string
+	outDir string
+	out    string
 }
 
+// statePaths keys state by a hash of the test id so any id maps to a distinct,
+// safe file name.
 func (r *Runner) statePaths(ruleID string) statePaths {
-	safeID := strings.NewReplacer("/", "-", "\\", "-", " ", "-").Replace(ruleID)
-	dir := filepath.Join(r.cfg.RepoRoot, ".nl-test", "state")
-	return statePaths{in: filepath.Join(dir, safeID), out: filepath.Join(dir, safeID+".next")}
+	sum := sha256.Sum256([]byte(ruleID))
+	return statePaths{in: filepath.Join(r.cfg.RepoRoot, ".nl-test", "state", hex.EncodeToString(sum[:]))}
+}
+
+// prepare creates a fresh private directory for NLTEST_STATE_OUT next to the
+// state file, so the final rename stays on one filesystem and is atomic.
+func (s *statePaths) prepare() error {
+	dir := filepath.Dir(s.in)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	outDir, err := os.MkdirTemp(dir, ".out-*")
+	if err != nil {
+		return err
+	}
+	s.outDir = outDir
+	s.out = filepath.Join(outDir, "state")
+	return nil
 }
 
 // settle persists the preflight's new state only for PASS and SKIP: a FAIL or
 // ERROR means the input was not verified, so the next run must see it again.
 func (s statePaths) settle(status Status) error {
+	if s.outDir == "" {
+		return nil
+	}
+	defer os.RemoveAll(s.outDir)
 	if status != StatusPass && status != StatusSkip {
-		if err := os.Remove(s.out); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("discard preflight state: %w", err)
-		}
 		return nil
 	}
 	if _, err := os.Stat(s.out); os.IsNotExist(err) {
@@ -485,12 +504,9 @@ type preflightOutput struct {
 	Stderr string
 }
 
-func (r *Runner) runPreflight(ctx context.Context, workDir string, rule Rule, state statePaths) (PreflightAction, preflightOutput, error) {
+func (r *Runner) runPreflight(ctx context.Context, workDir string, rule Rule, state *statePaths) (PreflightAction, preflightOutput, error) {
 	p := *rule.Preflight
-	if err := os.MkdirAll(filepath.Dir(state.out), 0o755); err != nil {
-		return PreflightFail, preflightOutput{}, err
-	}
-	if err := os.Remove(state.out); err != nil && !os.IsNotExist(err) {
+	if err := state.prepare(); err != nil {
 		return PreflightFail, preflightOutput{}, err
 	}
 	env := []string{
