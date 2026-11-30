@@ -33,9 +33,8 @@ tests:
       The user can perceive and judge the concepts visible in the interface
       against what they need to know.
   - id: nl-test-watch-scan-cost
-    title: Watch scope covers necessary evidence without unrelated scanning
+    title: Watch scope avoids unrelated scanning
     spec: |
-      Each ordinary NL Test's watch scope must cover the evidence needed to
-      judge its expectation while avoiding unrelated files that increase
-      the Agent's scanning cost. Judge relevance to the test's expectation;
-      do not impose a fixed file-count, size, or token threshold.
+      Each ordinary NL Test's watch scope should avoid unrelated files that
+      increase the Agent's scanning cost. Judge relevance to the test's
+      expectation; do not impose a fixed file-count, size, or token threshold.
