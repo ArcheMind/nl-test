@@ -1,256 +1,91 @@
 package nltest
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
-	"strings"
-
-	"gopkg.in/yaml.v3"
+	"time"
 )
 
-// Board keys owned by nl-test; every other front matter key is preserved.
+// result.json keys owned by nl-test; every other key is preserved.
 const (
-	boardVerdict     = "verdict"
-	boardSummary     = "summary"
-	boardLastVerdict = "last_verdict"
-	boardPreflight   = "preflight"
-	boardTODO        = "TODO"
+	resultVerdict     = "verdict"
+	resultSummary     = "summary"
+	resultLastVerdict = "last_verdict"
+	resultPreflight   = "preflight"
+	verdictTODO       = "TODO"
 
-	boardSectionBegin = "<!-- nl-test:begin (program-owned, rewritten every run) -->"
-	boardSectionEnd   = "<!-- nl-test:end -->"
+	boardFileName  = "board.md"
+	resultFileName = "result.json"
 )
 
-// board is a parsed board file: YAML front matter plus a Markdown body.
-type board struct {
-	front *yaml.Node
-	body  string
-}
-
-// boardPath keys boards by a hash of the test id so any id maps to a distinct,
-// safe file name.
-func boardPath(repoRoot, ruleID string) string {
+// boardDir keys boards by a hash of the test id so any id maps to a distinct,
+// safe directory name.
+func boardDir(repoRoot, ruleID string) string {
 	sum := sha256.Sum256([]byte(ruleID))
-	return filepath.Join(repoRoot, ".nl-test", "board", hex.EncodeToString(sum[:])+".md")
+	return filepath.Join(repoRoot, ".nl-test", "board", hex.EncodeToString(sum[:]))
 }
 
-func parseBoard(data []byte) (*board, error) {
-	s := string(data)
-	first, rest, ok := cutLine(s)
-	if !ok || first != "---" {
-		return nil, errors.New("board does not start with a YAML front matter line \"---\"")
+func boardFile(dir string) string  { return filepath.Join(dir, boardFileName) }
+func resultFile(dir string) string { return filepath.Join(dir, resultFileName) }
+
+// result keeps raw values so unknown keys round-trip unchanged.
+type result map[string]json.RawMessage
+
+func parseResult(data []byte) (result, error) {
+	var r result
+	if err := json.Unmarshal(data, &r); err != nil {
+		return nil, fmt.Errorf("invalid JSON: %w", err)
 	}
-	var front, body string
-	closed := false
-	for off := 0; off < len(rest); {
-		line, tail, _ := cutLine(rest[off:])
-		if line == "---" {
-			front, body, closed = rest[:off], tail, true
-			break
-		}
-		off = len(rest) - len(tail)
+	if r == nil {
+		return nil, errors.New("not a JSON object")
 	}
-	if !closed {
-		return nil, errors.New("board front matter has no closing \"---\" line")
-	}
-	// Decoding into a map rejects duplicate keys, which a Node decode accepts.
-	var probe map[string]any
-	if err := yaml.Unmarshal([]byte(front), &probe); err != nil {
-		return nil, fmt.Errorf("board front matter is invalid YAML: %w", err)
-	}
-	var doc yaml.Node
-	if err := yaml.Unmarshal([]byte(front), &doc); err != nil {
-		return nil, fmt.Errorf("board front matter is invalid YAML: %w", err)
-	}
-	mapping := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
-	if doc.Kind == yaml.DocumentNode && len(doc.Content) == 1 {
-		if doc.Content[0].Kind != yaml.MappingNode {
-			return nil, errors.New("board front matter is not a YAML mapping")
-		}
-		mapping = doc.Content[0]
-	}
-	return &board{front: mapping, body: body}, nil
+	return r, nil
 }
 
-// cutLine splits off the first line, accepting LF or CRLF endings.
-func cutLine(s string) (line, rest string, ok bool) {
-	i := strings.IndexByte(s, '\n')
-	if i < 0 {
-		return s, "", s != ""
+func (r result) str(key string) (string, bool) {
+	raw, ok := r[key]
+	if !ok {
+		return "", false
 	}
-	return strings.TrimSuffix(s[:i], "\r"), s[i+1:], true
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", false
+	}
+	return s, true
 }
 
-func (b *board) get(key string) *yaml.Node {
-	for i := 0; i+1 < len(b.front.Content); i += 2 {
-		if b.front.Content[i].Value == key {
-			return b.front.Content[i+1]
-		}
-	}
-	return nil
+func (r result) setStr(key, value string) {
+	raw, _ := json.Marshal(value)
+	r[key] = raw
 }
 
-func (b *board) put(key string, value *yaml.Node) {
-	for i := 0; i+1 < len(b.front.Content); i += 2 {
-		if b.front.Content[i].Value == key {
-			b.front.Content[i+1] = value
-			return
-		}
-	}
-	b.front.Content = append(b.front.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}, value)
-}
-
-func (b *board) setString(key, value string) {
-	b.put(key, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: value})
-}
-
-func (b *board) render() ([]byte, error) {
-	var buf bytes.Buffer
-	buf.WriteString("---\n")
-	if len(b.front.Content) > 0 {
-		enc := yaml.NewEncoder(&buf)
-		enc.SetIndent(2)
-		if err := enc.Encode(b.front); err != nil {
-			return nil, err
-		}
-		if err := enc.Close(); err != nil {
-			return nil, err
-		}
-	}
-	buf.WriteString("---\n")
-	buf.WriteString(b.body)
-	return buf.Bytes(), nil
-}
-
-// verdict returns the agent's PASS/FAIL verdict and summary.
-func (b *board) verdict() (Status, string, error) {
-	v := b.get(boardVerdict)
-	if v == nil {
-		return "", "", errors.New("board front matter has no verdict")
-	}
-	if v.Kind != yaml.ScalarNode {
-		return "", "", errors.New("board verdict is not a scalar")
-	}
-	var summary string
-	if s := b.get(boardSummary); s != nil {
-		if s.Kind != yaml.ScalarNode {
-			return "", "", errors.New("board summary is not a string")
-		}
-		summary = s.Value
-	}
-	switch v.Value {
-	case string(StatusPass):
-		return StatusPass, summary, nil
-	case string(StatusFail):
-		return StatusFail, summary, nil
-	case boardTODO:
-		return "", "", errors.New("agent left the board verdict as TODO")
-	default:
-		return "", "", fmt.Errorf("board verdict %q is not PASS or FAIL", v.Value)
-	}
-}
-
-func boardSection(rule Rule) string {
-	var b strings.Builder
-	b.WriteString(boardSectionBegin + "\n")
-	title := rule.Title
-	if title == "" {
-		title = rule.ID
-	}
-	fmt.Fprintf(&b, "# %s\n\n", title)
-	fmt.Fprintf(&b, "- Test: `%s`\n", rule.ID)
-	if len(rule.GoalChain) > 0 {
-		fmt.Fprintf(&b, "- Goal chain: %s → %s\n", strings.Join(rule.GoalChain, " → "), rule.ID)
-	}
-	if rule.Meta {
-		b.WriteString("- Project NL Test contract over the governed test definitions\n")
-	}
-	b.WriteString(boardSectionEnd)
-	return b.String()
-}
-
-// refreshSection leaves exactly one program section, in place of the first
-// complete one (or at the top), and drops stale or unpaired markers while
-// keeping every other byte of the body.
-func refreshSection(body, section string) string {
-	type span struct{ start, end int }
-	var drop []span
-	insertAt := -1
-	openBegin := -1
-	for i := 0; i < len(body); {
-		switch {
-		case strings.HasPrefix(body[i:], boardSectionBegin):
-			if openBegin >= 0 {
-				drop = append(drop, span{openBegin, openBegin + len(boardSectionBegin)})
-			}
-			openBegin = i
-			i += len(boardSectionBegin)
-		case strings.HasPrefix(body[i:], boardSectionEnd):
-			end := i + len(boardSectionEnd)
-			if openBegin >= 0 {
-				if insertAt < 0 {
-					insertAt = openBegin
-				}
-				drop = append(drop, span{openBegin, end})
-				openBegin = -1
-			} else {
-				drop = append(drop, span{i, end})
-			}
-			i = end
-		default:
-			i++
-		}
-	}
-	if openBegin >= 0 {
-		drop = append(drop, span{openBegin, openBegin + len(boardSectionBegin)})
-	}
-	sort.Slice(drop, func(a, b int) bool { return drop[a].start < drop[b].start })
-
-	var out strings.Builder
-	prev := 0
-	for _, d := range drop {
-		out.WriteString(body[prev:d.start])
-		prev = d.end
-		if d.start == insertAt {
-			out.WriteString(section)
-		} else if strings.HasPrefix(body[prev:], "\n") {
-			prev++
-		}
-	}
-	out.WriteString(body[prev:])
-	if insertAt < 0 {
-		return section + "\n" + out.String()
-	}
-	return out.String()
-}
-
-func readBoard(path string) (*board, error) {
+func readResult(path string) (result, error) {
 	data, err := os.ReadFile(path)
-	logf("board_read path=%q content=%q err=%v", path, data, err)
+	logf("result_read path=%q content=%q err=%v", path, data, err)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, fmt.Errorf("board %s is missing", path)
+			return nil, fmt.Errorf("result %s is missing", path)
 		}
-		return nil, fmt.Errorf("read board %s: %w", path, err)
+		return nil, fmt.Errorf("read result %s: %w", path, err)
 	}
-	b, err := parseBoard(data)
+	r, err := parseResult(data)
 	if err != nil {
-		return nil, fmt.Errorf("board %s: %w", path, err)
+		return nil, fmt.Errorf("result %s: %w", path, err)
 	}
-	return b, nil
+	return r, nil
 }
 
-func writeBoard(path string, b *board) error {
-	data, err := b.render()
+func writeResult(path string, r result) error {
+	data, err := json.MarshalIndent(r, "", "  ")
 	if err != nil {
-		return fmt.Errorf("render board %s: %w", path, err)
+		return fmt.Errorf("render result %s: %w", path, err)
 	}
-	return writeFileAtomic(path, data)
+	return writeFileAtomic(path, append(data, '\n'))
 }
 
 func writeFileAtomic(path string, data []byte) error {
@@ -284,94 +119,133 @@ func writeFileAtomic(path string, data []byte) error {
 	return nil
 }
 
-// readBoardVerdict is the only source of an agent verdict.
-func readBoardVerdict(path string) (Status, string, error) {
-	b, err := readBoard(path)
+// readVerdict is the only source of an agent verdict.
+func readVerdict(path string) (Status, string, error) {
+	r, err := readResult(path)
 	if err != nil {
 		return "", "", err
 	}
-	v, summary, err := b.verdict()
-	if err != nil {
-		return "", "", fmt.Errorf("board %s: %w", path, err)
+	v, ok := r.str(resultVerdict)
+	if !ok {
+		return "", "", fmt.Errorf("result %s: verdict is missing or not a string", path)
 	}
-	return v, summary, nil
+	summary, ok := r.str(resultSummary)
+	if _, present := r[resultSummary]; present && !ok {
+		return "", "", fmt.Errorf("result %s: summary is not a string", path)
+	}
+	switch v {
+	case string(StatusPass):
+		return StatusPass, summary, nil
+	case string(StatusFail):
+		return StatusFail, summary, nil
+	case verdictTODO:
+		return "", "", fmt.Errorf("result %s: agent left the verdict as TODO", path)
+	default:
+		return "", "", fmt.Errorf("result %s: verdict %q is not PASS or FAIL", path, v)
+	}
 }
 
-// copyBoardWithVerdict writes src to dst with its verdict replaced.
-func copyBoardWithVerdict(src, dst string, v Status) error {
-	b, err := readBoard(src)
+func setVerdict(path string, v Status) error {
+	r, err := readResult(path)
 	if err != nil {
 		return err
 	}
-	b.setString(boardVerdict, string(v))
-	return writeBoard(dst, b)
+	r.setStr(resultVerdict, string(v))
+	return writeResult(path, r)
 }
 
-// boardRun tracks one test's board across a run so ERROR can restore it.
+// boardRun tracks one test's board across a run so ERROR can restore result.json.
 type boardRun struct {
-	path  string
-	prior []byte // nil when the board did not exist before the run
+	dir          string
+	priorResult  []byte // nil when no valid result.json existed before the run
+	createdBoard bool
 }
 
-func newBoard(body string) *board {
-	b := &board{front: &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}, body: body}
-	b.setString(boardVerdict, boardTODO)
-	b.setString(boardSummary, "")
-	b.setString(boardLastVerdict, "")
-	b.put(boardPreflight, &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map", Style: yaml.FlowStyle})
-	return b
+func freshResult() result {
+	r := result{resultPreflight: json.RawMessage("{}")}
+	r.setStr(resultLastVerdict, "")
+	return r
 }
 
-// beginBoard creates the skeleton or refreshes an existing board for a new run.
-func beginBoard(path string, rule Rule) (*boardRun, error) {
-	run := &boardRun{path: path}
+// beginBoard prepares the board directory for a new run. board.md is only
+// created when missing; result.json is reset to TODO.
+func beginBoard(dir string) (*boardRun, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, fmt.Errorf("create board dir %s: %w", dir, err)
+	}
+	run := &boardRun{dir: dir}
+	f, err := os.OpenFile(boardFile(dir), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	switch {
+	case err == nil:
+		run.createdBoard = true
+		if err := f.Close(); err != nil {
+			return nil, fmt.Errorf("create %s: %w", boardFile(dir), err)
+		}
+	case !os.IsExist(err):
+		return nil, fmt.Errorf("create %s: %w", boardFile(dir), err)
+	}
+
+	path := resultFile(dir)
 	data, err := os.ReadFile(path)
-	logf("board_begin rule=%s path=%q prior=%q err=%v", rule.ID, path, data, err)
-	var b *board
+	logf("result_begin dir=%q prior=%q err=%v", dir, data, err)
+	var r result
 	switch {
 	case os.IsNotExist(err):
-		b = newBoard(boardSection(rule) + "\n")
+		r = freshResult()
 	case err != nil:
-		return nil, fmt.Errorf("read board %s: %w", path, err)
+		return nil, fmt.Errorf("read result %s: %w", path, err)
 	default:
-		run.prior = data
 		var parseErr error
-		if b, parseErr = parseBoard(data); parseErr != nil {
-			// A hand-corrupted board must not block every later run; keeping the
-			// whole old content as body loses nothing.
-			logf("board_recover rule=%s path=%q err=%q", rule.ID, path, parseErr)
-			b = newBoard(boardSection(rule) + "\n" + string(data))
+		if r, parseErr = parseResult(data); parseErr != nil {
+			// A hand-corrupted result must not block every later run.
+			moved := fmt.Sprintf("%s.corrupt-%s", path, time.Now().UTC().Format("20060102T150405.000000000Z"))
+			renameErr := os.Rename(path, moved)
+			logf("result_corrupt path=%q moved_to=%q parse_err=%q rename_err=%v", path, moved, parseErr, renameErr)
+			if renameErr != nil {
+				return nil, fmt.Errorf("move corrupt result %s: %w", path, renameErr)
+			}
+			r = freshResult()
 			break
 		}
-		b.body = refreshSection(b.body, boardSection(rule))
-		if prev := b.get(boardVerdict); prev != nil && prev.Kind == yaml.ScalarNode && prev.Value != boardTODO {
-			b.setString(boardLastVerdict, prev.Value)
+		run.priorResult = data
+		if prev, ok := r.str(resultVerdict); ok && prev != verdictTODO {
+			r.setStr(resultLastVerdict, prev)
 		}
-		if b.get(boardPreflight) == nil {
-			b.put(boardPreflight, &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map", Style: yaml.FlowStyle})
+		if _, ok := r[resultLastVerdict]; !ok {
+			r.setStr(resultLastVerdict, "")
+		}
+		if _, ok := r[resultPreflight]; !ok {
+			r[resultPreflight] = json.RawMessage("{}")
 		}
 	}
-	b.setString(boardVerdict, boardTODO)
-	b.setString(boardSummary, "")
-	if b.get(boardLastVerdict) == nil {
-		b.setString(boardLastVerdict, "")
-	}
-	if err := writeBoard(path, b); err != nil {
-		return nil, fmt.Errorf("write board %s: %w", path, err)
+	r.setStr(resultVerdict, verdictTODO)
+	r.setStr(resultSummary, "")
+	if err := writeResult(path, r); err != nil {
+		return nil, fmt.Errorf("write result %s: %w", path, err)
 	}
 	return run, nil
 }
 
-// restore puts back the pre-run board, because an ERROR verified nothing.
+// restore puts back the pre-run result.json, because an ERROR verified
+// nothing. board.md belongs to the agent and is kept unless this run created
+// it and nobody wrote to it.
 func (r *boardRun) restore() error {
-	if r.prior == nil {
-		if err := os.Remove(r.path); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("restore board %s: %w", r.path, err)
+	path := resultFile(r.dir)
+	if r.priorResult != nil {
+		if err := writeFileAtomic(path, r.priorResult); err != nil {
+			return fmt.Errorf("restore result %s: %w", path, err)
 		}
 		return nil
 	}
-	if err := writeFileAtomic(r.path, r.prior); err != nil {
-		return fmt.Errorf("restore board %s: %w", r.path, err)
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove result %s: %w", path, err)
+	}
+	if !r.createdBoard {
+		return nil
+	}
+	if info, err := os.Stat(boardFile(r.dir)); err == nil && info.Size() == 0 {
+		os.Remove(boardFile(r.dir))
+		os.Remove(r.dir) // only succeeds when nothing else is left
 	}
 	return nil
 }
@@ -379,5 +253,46 @@ func (r *boardRun) restore() error {
 // record stores a preflight-decided outcome so the next run's last_verdict
 // reflects it.
 func (r *boardRun) record(v Status) error {
-	return copyBoardWithVerdict(r.path, r.path, v)
+	return setVerdict(resultFile(r.dir), v)
+}
+
+// copyDir copies the regular files of src into a new dst directory.
+func copyDir(src, dst string) error {
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if !e.Type().IsRegular() {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(src, e.Name()))
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(dst, e.Name()), data, 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// persistCopy moves a run copy's files over the board directory.
+func persistCopy(src, dst string) error {
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if !e.Type().IsRegular() {
+			continue
+		}
+		if err := os.Rename(filepath.Join(src, e.Name()), filepath.Join(dst, e.Name())); err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -37,7 +37,7 @@ Unknown fields anywhere in a suite are load errors.
 
 `context` lists workspace-relative glob patterns for files the agent should
 read first. Beyond that, the agent decides what to inspect; a preflight can
-focus it by writing to the test's board (see below).
+focus it by writing to the test's `board.md` (see below).
 
 Example:
 
@@ -87,53 +87,50 @@ tests:
     # spec_file: docs/architecture.md
 ```
 
-**Board**: every test has one board file,
-`.nl-test/board/<sha256-hex of the test id>.md` under the repository root,
-persisted across runs. It is the test's result, the preflight's state, and the
-channel from the preflight to the agent. It is Markdown with YAML front matter:
+**Board**: every test has one board directory,
+`.nl-test/board/<sha256-hex of the test id>/` under the repository root,
+persisted across runs. It holds two files:
 
-```markdown
----
-verdict: TODO        # nl-test sets TODO before each run; the agent sets PASS | FAIL
-summary: ""          # one line, set by the agent
-last_verdict: PASS   # the previous run's verdict, moved here by nl-test
-preflight: {}        # free map owned by the preflight
----
-<!-- nl-test:begin (program-owned, rewritten every run) -->
-# <title>
+- `board.md`: the agent's free working record (plan, checklist, findings).
+  nl-test creates it empty when missing and never parses or rewrites it.
+  The preflight may append to it, for example a `## 待核查` checklist.
+- `result.json`: the structured result, pretty-printed with a 2-space indent:
 
-- Test: `<id>`
-- Goal chain: <Stakeholder> → <Interest> → <Expectation> → <id>
-<!-- nl-test:end -->
+```json
+{
+  "last_verdict": "PASS",
+  "preflight": {},
+  "summary": "",
+  "verdict": "TODO"
+}
 ```
 
-nl-test owns only `verdict`, `summary`, `last_verdict` and the delimited
-section; other front matter keys and every other byte of the body are
-preserved. Each run:
+nl-test owns `verdict`, `summary` and `last_verdict`; `preflight` is a free
+object owned by the preflight, and unknown keys are preserved. Each run:
 
-1. nl-test creates the skeleton, or refreshes its section, moves `verdict` to
-   `last_verdict` (unless it is `TODO`), and sets `verdict: TODO`,
-   `summary: ""`. Writes are atomic.
-2. The preflight runs and may edit the board in place, for example a
-   `## 待核查` checklist in the body or its state under `preflight`.
-3. On `continue`, the agent gets the board's absolute path, uses it as its
-   working record (re-reading it after a context compaction), and sets
-   `verdict` and `summary` before finishing. In `worktree`/`tempdir` isolation
-   the path still points at the repository root's board.
-4. The verdict is read only from the board. A missing board, invalid front
-   matter, a `TODO` verdict, or any value other than `PASS`/`FAIL` is `ERROR`.
-   The agent's final message is never parsed.
-5. When the preflight decides the outcome, nl-test records it as
-   `verdict: PASS | FAIL | SKIP`.
-6. The board is kept on every outcome except `ERROR`, which restores the
-   pre-run board (or removes a board the run created).
+1. nl-test creates the directory and any missing file, moves `verdict` to
+   `last_verdict` (unless it is `TODO`), and sets `verdict` to `"TODO"` and
+   `summary` to `""`. `result.json` is written atomically with mode 0644. A
+   `result.json` that is not a JSON object before the run is renamed to
+   `result.json.corrupt-<timestamp>` and recreated, and the run continues.
+2. The preflight runs and may edit both files in place.
+3. On `continue`, the agent gets both absolute paths, keeps its work in
+   `board.md` (re-reading it after a context compaction), and writes
+   `verdict` (`"PASS"` or `"FAIL"`) and a one-line `summary` into
+   `result.json` before finishing. In `worktree`/`tempdir` isolation the paths
+   still point at the repository root's board directory.
+4. The verdict is read only from `result.json`. A missing file, invalid JSON,
+   a `TODO` verdict, or any value other than `PASS`/`FAIL` is `ERROR`. The
+   agent's final message is never parsed.
+5. When the preflight decides the outcome, nl-test records it as `verdict`
+   `PASS`, `FAIL` or `SKIP`.
+6. Both files are kept on every outcome except `ERROR`, which restores the
+   pre-run `result.json` (or removes one the run created). `board.md` is never
+   restored; a `board.md` the run created and nobody wrote to is removed.
 
-With `judgment.runs > 1`, each run works on its own copy of the board after the
-preflight; the first copy is persisted with the merged verdict. A board whose
-front matter is invalid or unclosed before the run is recovered: its entire old
-content becomes body text under a fresh front matter, and the run continues.
-Invalid front matter after the agent's run is still `ERROR`. `.nl-test/` should be git-ignored;
-`nl-test clean` deletes it.
+With `judgment.runs > 1`, each run works on its own copy of the board directory
+after the preflight; the first copy is persisted with the merged verdict.
+`.nl-test/` should be git-ignored; `nl-test clean` deletes it.
 
 **Preflight contract**: `run` executes via `sh -c` with the workspace as cwd
 (the repository root, or the isolated worktree/tempdir). Its exit code selects
@@ -151,17 +148,18 @@ kept as `preflight_diagnostics` in results. If the preflight cannot be started,
 or the test's timeout or the run is cancelled while it runs, the test is
 `ERROR`.
 
-The preflight receives two environment variables:
+The preflight receives three environment variables:
 
 | Variable | Meaning |
 | --- | --- |
 | `NLTEST_DIFF_FILE` | Path to a file holding `git diff` of the working tree (staged, unstaged, and untracked files, excluding `.nl-test/`) against the `--diff-base` revision. Empty on a full run (no `--diff-base`). The file is deleted when the run ends. |
-| `NLTEST_BOARD_FILE` | Absolute path to this test's board, already refreshed for this run. |
+| `NLTEST_BOARD_FILE` | Absolute path to this test's `board.md`. |
+| `NLTEST_RESULT_FILE` | Absolute path to this test's `result.json`, already reset for this run. The preflight may keep its own state under `preflight`. |
 
 `--diff-base` only supplies the diff; it never selects or skips tests. A
 preflight that wants incremental runs implements that policy itself, for
-example by recording the last verified revision under `preflight` in the board
-and choosing `skip` when nothing relevant changed and `last_verdict` is `PASS`.
+example by recording the last verified revision under `preflight` in
+`result.json` and choosing `skip` when nothing relevant changed and `last_verdict` is `PASS`.
 
 **Pure-preflight tests**: When neither action is `continue`, `spec`/`spec_file`
 is optional, no AI agent is invoked, and results report `agent: "preflight"`.
@@ -175,7 +173,7 @@ is optional, no AI agent is invoked, and results report `agent: "preflight"`.
 - **`--context-window` (default `25000`)**: a *suggested* context length. Each
   time a session's provider-measured live context usage rises from at or below
   this value to above it, nl-test sends the session one live steer suggesting it
-  run `/compact` and pointing at its board, where its progress is kept. It fires again only after usage has dropped back to or below
+  run `/compact` and pointing at its `board.md`, where its progress is kept. It fires again only after usage has dropped back to or below
   the value and crosses it again. nl-test never enforces it, never retires a
   session, and never checks whether the agent complied.
 
@@ -190,8 +188,8 @@ is optional, no AI agent is invoked, and results report `agent: "preflight"`.
 
 ## 5. Judgment & Evidence Contract
 
-- **`boolean` mode**: Agent sets the board's `verdict` to `PASS` or `FAIL`, keeping verifiable evidence (`file:line` or command output) in the board body.
-- **`rubric` mode**: Agent records each criterion's score (`0-100`) and the weighted score in the board body, and sets `verdict: PASS` iff the weighted score `>= min_score`. nl-test reads only the verdict; scores are not reported.
+- **`boolean` mode**: Agent sets `verdict` in `result.json` to `PASS` or `FAIL`, keeping verifiable evidence (`file:line` or command output) in `board.md`.
+- **`rubric` mode**: Agent records each criterion's score (`0-100`) and the weighted score in `board.md`, and sets `verdict` to `PASS` iff the weighted score `>= min_score`. nl-test reads only the verdict; scores are not reported.
 - When `runs > 1`, `nl-test` executes `runs` independent attempts and aggregates their verdicts: `median` and `majority` take the majority verdict; `all` requires every attempt to pass.
 
 ## 6. Project NL Test Contracts

@@ -20,7 +20,7 @@ type ExecRequest struct {
 	WorkDir      string
 	ContextFiles []string
 	ReviewScope  []string
-	BoardPath    string
+	BoardDir     string
 	Agent        string
 	Model        string
 	Mode         string
@@ -29,7 +29,7 @@ type ExecRequest struct {
 }
 
 // ExecResponse is the outcome of executing a test. Executors report only
-// errors in Verdict; the runner reads PASS/FAIL from the board.
+// errors in Verdict; the runner reads PASS/FAIL from result.json.
 type ExecResponse struct {
 	Verdict    Status       `json:"verdict"`
 	Summary    string       `json:"summary"`
@@ -253,7 +253,7 @@ func BuildPrompt(req ExecRequest) string {
 	b.WriteString("You are verifying a project test/rule in a repository.\n")
 	b.WriteString("Inspect the repository in the workspace and verify the specification below.\n")
 	if rule.Isolation == IsolationReadOnly {
-		b.WriteString("Do NOT modify repository files; write only to your board file.\n")
+		b.WriteString("Do NOT modify repository files; write only to your board.md and result.json.\n")
 	}
 	b.WriteString("\n")
 	fmt.Fprintf(&b, "Test ID: %s\n", rule.ID)
@@ -306,15 +306,16 @@ func BuildPrompt(req ExecRequest) string {
 
 	if rule.Judgment.Mode == JudgmentRubric {
 		b.WriteString("\n\n## Rubric Scoring Criteria\n")
-		fmt.Fprintf(&b, "Record each criterion's 0-100 score and the weighted score in the board body; nl-test reads only the verdict. Set PASS iff the weighted score >= %d.\n", rule.Judgment.MinScore)
+		fmt.Fprintf(&b, "Record each criterion's 0-100 score and the weighted score in board.md; nl-test reads only the verdict. Set PASS iff the weighted score >= %d.\n", rule.Judgment.MinScore)
 		for _, c := range rule.Judgment.Criteria {
 			fmt.Fprintf(&b, "- %s (weight %d): %s\n", c.Name, c.Weight, c.Desc)
 		}
 	}
 
 	b.WriteString("\n\n## Board\n\n")
-	fmt.Fprintf(&b, "Board file: %s\n\n", req.BoardPath)
-	b.WriteString("The board is your working record for this test: keep your plan, checklist and findings in its Markdown body as you work. After a context compaction, re-read the board to resume.\n\n")
-	b.WriteString("Before you finish, set `verdict` and `summary` in the board's YAML front matter: `verdict: PASS` if the specification is satisfied or `verdict: FAIL` if any violation is found, and `summary` as a one-line explanation.\n")
+	fmt.Fprintf(&b, "- board.md: %s\n", boardFile(req.BoardDir))
+	fmt.Fprintf(&b, "- result.json: %s\n\n", resultFile(req.BoardDir))
+	b.WriteString("board.md is your working record: keep your plan, checklist and findings there. After a context compaction, re-read board.md to resume.\n\n")
+	b.WriteString("Before you finish, write result.json with `verdict` set to \"PASS\" if the specification is satisfied or \"FAIL\" if any violation is found, and `summary` as a one-line explanation. Keep its other keys.\n")
 	return b.String()
 }

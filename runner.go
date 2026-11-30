@@ -304,7 +304,7 @@ func (r *Runner) executeOne(ctx context.Context, rule Rule, groupMu *sync.Mutex)
 
 	executeIn := func(workDir string) (ExecResponse, error) {
 		if rule.Preflight != nil && !r.cfg.DryRun {
-			action, out, preErr := r.runPreflight(ruleCtx, workDir, rule, board.path)
+			action, out, preErr := r.runPreflight(ruleCtx, workDir, rule, board.dir)
 			preflightDiagnostics = out.Stderr
 			if preErr != nil {
 				resultAgent = "preflight"
@@ -355,17 +355,17 @@ func (r *Runner) executeOne(ctx context.Context, rule Rule, groupMu *sync.Mutex)
 		}
 		if runs == 1 {
 			if board != nil {
-				req.BoardPath = board.path
+				req.BoardDir = board.dir
 			}
 			return r.runAgent(ruleCtx, req)
 		}
-		return r.runAgentRepeated(ruleCtx, req, runs, board.path)
+		return r.runAgentRepeated(ruleCtx, req, runs, board.dir)
 	}
 
 	var resp ExecResponse
 	var err error
 	if !r.cfg.DryRun {
-		board, err = beginBoard(boardPath(r.cfg.RepoRoot, rule.ID), rule)
+		board, err = beginBoard(boardDir(r.cfg.RepoRoot, rule.ID))
 		if err != nil {
 			resp = ExecResponse{Verdict: StatusError, Summary: err.Error()}
 		}
@@ -426,30 +426,22 @@ func (r *Runner) executeOne(ctx context.Context, rule Rule, groupMu *sync.Mutex)
 	return result
 }
 
-// runAgentRepeated gives every run its own copy of the post-preflight board,
-// then persists the first copy carrying the merged verdict.
-func (r *Runner) runAgentRepeated(ctx context.Context, req ExecRequest, runs int, path string) (ExecResponse, error) {
-	src, err := os.ReadFile(path)
+// runAgentRepeated gives every run its own copy of the post-preflight board
+// directory, then persists the first copy carrying the merged verdict.
+func (r *Runner) runAgentRepeated(ctx context.Context, req ExecRequest, runs int, dir string) (ExecResponse, error) {
+	tmp, err := os.MkdirTemp(filepath.Dir(dir), ".runs-*")
 	if err != nil {
 		return ExecResponse{Verdict: StatusError, Summary: err.Error()}, err
 	}
-	dir, err := os.MkdirTemp(filepath.Dir(path), ".runs-*")
-	if err != nil {
-		return ExecResponse{Verdict: StatusError, Summary: err.Error()}, err
-	}
-	defer os.RemoveAll(dir)
+	defer os.RemoveAll(tmp)
 
 	attempts := make([]ExecResponse, 0, runs)
-	var first string
 	for k := 1; k <= runs; k++ {
-		copyPath := filepath.Join(dir, fmt.Sprintf("run-%d.md", k))
-		if err := os.WriteFile(copyPath, src, 0o644); err != nil {
+		copyDirPath := filepath.Join(tmp, fmt.Sprintf("run-%d", k))
+		if err := copyDir(dir, copyDirPath); err != nil {
 			return ExecResponse{Verdict: StatusError, Summary: err.Error()}, err
 		}
-		if k == 1 {
-			first = copyPath
-		}
-		req.BoardPath = copyPath
+		req.BoardDir = copyDirPath
 		resp, err := r.runAgent(ctx, req)
 		if err != nil {
 			return resp, err
@@ -457,7 +449,11 @@ func (r *Runner) runAgentRepeated(ctx context.Context, req ExecRequest, runs int
 		attempts = append(attempts, resp)
 	}
 	merged := aggregateResponses(attempts, req.Rule.Judgment)
-	if err := copyBoardWithVerdict(first, path, merged.Verdict); err != nil {
+	first := filepath.Join(tmp, "run-1")
+	if err := setVerdict(resultFile(first), merged.Verdict); err != nil {
+		return ExecResponse{Verdict: StatusError, Summary: err.Error()}, err
+	}
+	if err := persistCopy(first, dir); err != nil {
 		return ExecResponse{Verdict: StatusError, Summary: err.Error()}, err
 	}
 	return merged, nil
@@ -481,8 +477,9 @@ func (r *Runner) repoRelative(paths []string) ([]string, error) {
 
 // Preflight environment contract; see PROTOCOL.md.
 const (
-	EnvDiffFile  = "NLTEST_DIFF_FILE"
-	EnvBoardFile = "NLTEST_BOARD_FILE"
+	EnvDiffFile   = "NLTEST_DIFF_FILE"
+	EnvBoardFile  = "NLTEST_BOARD_FILE"
+	EnvResultFile = "NLTEST_RESULT_FILE"
 )
 
 type preflightOutput struct {
@@ -490,11 +487,12 @@ type preflightOutput struct {
 	Stderr string
 }
 
-func (r *Runner) runPreflight(ctx context.Context, workDir string, rule Rule, board string) (PreflightAction, preflightOutput, error) {
+func (r *Runner) runPreflight(ctx context.Context, workDir string, rule Rule, dir string) (PreflightAction, preflightOutput, error) {
 	p := *rule.Preflight
 	env := []string{
 		EnvDiffFile + "=" + r.diffFile,
-		EnvBoardFile + "=" + board,
+		EnvBoardFile + "=" + boardFile(dir),
+		EnvResultFile + "=" + resultFile(dir),
 	}
 	cmd := exec.CommandContext(ctx, "sh", "-c", p.Run)
 	cmd.Dir = workDir

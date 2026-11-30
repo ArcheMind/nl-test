@@ -16,7 +16,7 @@ const (
 )
 
 // The steer must never start with "/" or the agent would run it as a command.
-const compactSteerFormat = "Your context is now about %d tokens, above the suggested %d. Consider running /compact; your progress is in the board %s."
+const compactSteerFormat = "Your context is now about %d tokens, above the suggested %d. Consider running /compact; your progress is in your board.md at %s."
 
 // compactNudge detects fresh upward crossings of the suggested context length.
 type compactNudge struct {
@@ -63,7 +63,7 @@ func (r *Runner) runAgent(ctx context.Context, req ExecRequest) (ExecResponse, e
 		steers  sync.WaitGroup
 	)
 	steer := func(s SteerableSession, u ContextUsage) {
-		msg := fmt.Sprintf(compactSteerFormat, u.Tokens, r.cfg.ContextWindow, req.BoardPath)
+		msg := fmt.Sprintf(compactSteerFormat, u.Tokens, r.cfg.ContextWindow, boardFile(req.BoardDir))
 		steers.Add(1)
 		go func() {
 			defer steers.Done()
@@ -125,16 +125,16 @@ func (r *Runner) runAgent(ctx context.Context, req ExecRequest) (ExecResponse, e
 	if err != nil || r.cfg.DryRun {
 		return resp, err
 	}
-	// The board is the only verdict source: the final message can be replaced
+	// result.json is the only verdict source: the final message can be replaced
 	// by a later turn (e.g. one triggered by the compact steer).
-	verdict, summary, boardErr := readBoardVerdict(req.BoardPath)
-	if boardErr != nil {
+	verdict, summary, resultErr := readVerdict(resultFile(req.BoardDir))
+	if resultErr != nil {
 		resp.Verdict = StatusError
-		resp.Summary = boardErr.Error()
-		return resp, boardErr
+		resp.Summary = resultErr.Error()
+		return resp, resultErr
 	}
 	resp.Verdict = verdict
 	resp.Summary = summary
-	logf("agent_verdict rule=%s board=%q verdict=%s summary=%q", req.Rule.ID, req.BoardPath, verdict, summary)
+	logf("agent_verdict rule=%s result=%q verdict=%s summary=%q", req.Rule.ID, resultFile(req.BoardDir), verdict, summary)
 	return resp, nil
 }

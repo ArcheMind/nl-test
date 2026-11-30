@@ -28,29 +28,25 @@ func (s *spyExecutor) Execute(_ context.Context, req ExecRequest) (ExecResponse,
 }
 
 // agentWritesBoard turns a mock's intended verdict into what a real agent
-// does: it writes the board and reports no verdict itself.
+// does: it writes result.json and reports no verdict itself.
 func agentWritesBoard(req ExecRequest, resp ExecResponse, err error) (ExecResponse, error) {
 	if err != nil || (resp.Verdict != StatusPass && resp.Verdict != StatusFail) {
 		return resp, err
 	}
-	if fillErr := fillBoard(req.BoardPath, resp.Verdict, resp.Summary); fillErr != nil {
+	if fillErr := fillResult(req.BoardDir, resp.Verdict, resp.Summary); fillErr != nil {
 		return ExecResponse{}, fillErr
 	}
 	return ExecResponse{Text: "done"}, nil
 }
 
-func fillBoard(path string, v Status, summary string) error {
-	data, err := os.ReadFile(path)
+func fillResult(dir string, v Status, summary string) error {
+	r, err := readResult(resultFile(dir))
 	if err != nil {
 		return err
 	}
-	b, err := parseBoard(data)
-	if err != nil {
-		return err
-	}
-	b.setString(boardVerdict, string(v))
-	b.setString(boardSummary, summary)
-	return writeBoard(path, b)
+	r.setStr(resultVerdict, string(v))
+	r.setStr(resultSummary, summary)
+	return writeResult(resultFile(dir), r)
 }
 
 func writeSuiteFile(t *testing.T, dir, name, content string) string {
@@ -342,7 +338,8 @@ tests:
 type promptExecutor struct {
 	mu       sync.Mutex
 	prompts  map[string]string
-	boards   map[string]string // board content the agent saw
+	boards   map[string]string // board.md content the agent saw
+	results  map[string]string // result.json content the agent saw
 	verdicts map[string]Status
 }
 
@@ -352,10 +349,13 @@ func (e *promptExecutor) Execute(_ context.Context, req ExecRequest) (ExecRespon
 	if e.prompts == nil {
 		e.prompts = map[string]string{}
 		e.boards = map[string]string{}
+		e.results = map[string]string{}
 	}
 	e.prompts[req.Rule.ID] = req.Prompt
-	board, _ := os.ReadFile(req.BoardPath)
+	board, _ := os.ReadFile(boardFile(req.BoardDir))
 	e.boards[req.Rule.ID] = string(board)
+	res, _ := os.ReadFile(resultFile(req.BoardDir))
+	e.results[req.Rule.ID] = string(res)
 	v := e.verdicts[req.Rule.ID]
 	if v == "" {
 		v = StatusPass
@@ -371,10 +371,11 @@ func preflightRule(id, run string, exit0, nonzero PreflightAction) Rule {
 
 func TestPreflightBoardEnvAndInPlaceEdit(t *testing.T) {
 	repo := t.TempDir()
-	// The preflight edits the board in place; stdout is only a diagnostic.
-	edit := `[ -z "${NLTEST_STATE_IN+x}${NLTEST_STATE_OUT+x}" ] || exit 9; ` +
-		`echo stdout-is-not-forwarded; printf '\n## 待核查\n- [ ] diff=[%s]\n' "$NLTEST_DIFF_FILE" >> "$NLTEST_BOARD_FILE"; ` +
-		`sed -i.bak 's/^preflight: {}$/preflight: {rev: abc}/' "$NLTEST_BOARD_FILE" && rm "$NLTEST_BOARD_FILE.bak"`
+	// The preflight edits both files in place; stdout is only a diagnostic.
+	edit := `case "$NLTEST_BOARD_FILE" in /*/board.md) ;; *) exit 9;; esac; ` +
+		`case "$NLTEST_RESULT_FILE" in /*/result.json) ;; *) exit 9;; esac; ` +
+		`echo stdout-is-not-forwarded; printf '## 待核查\n- [ ] diff=[%s]\n' "$NLTEST_DIFF_FILE" >> "$NLTEST_BOARD_FILE"; ` +
+		`sed -i.bak 's/"preflight": {}/"preflight": {"rev": "abc"}/' "$NLTEST_RESULT_FILE" && rm "$NLTEST_RESULT_FILE.bak"`
 	rules := []Rule{
 		preflightRule("fwd", edit, PreflightContinue, PreflightFail),
 		preflightRule("skip", `echo nothing to review; exit 3`, PreflightContinue, PreflightSkip),
@@ -404,27 +405,32 @@ func TestPreflightBoardEnvAndInPlaceEdit(t *testing.T) {
 		t.Fatal("skip action must not invoke an agent")
 	}
 
-	path := boardPath(repo, "fwd")
+	dir := boardDir(repo, "fwd")
 	prompt := exec.prompts["fwd"]
 	if strings.Contains(prompt, "stdout-is-not-forwarded") || strings.Contains(prompt, "Preflight Output") {
 		t.Fatalf("preflight stdout leaked into the prompt:\n%s", prompt)
 	}
-	if !strings.Contains(prompt, "Board file: "+path) {
-		t.Fatalf("prompt lacks the board path:\n%s", prompt)
+	if !strings.Contains(prompt, "board.md: "+boardFile(dir)) || !strings.Contains(prompt, "result.json: "+resultFile(dir)) {
+		t.Fatalf("prompt lacks the board paths:\n%s", prompt)
 	}
-	seen := exec.boards["fwd"]
-	if !strings.Contains(seen, "## 待核查\n- [ ] diff=[]") || !strings.Contains(seen, "preflight: {rev: abc}") {
-		t.Fatalf("agent did not see the preflight's in-place edits:\n%s", seen)
+	if got := exec.boards["fwd"]; got != "## 待核查\n- [ ] diff=[]\n" {
+		t.Fatalf("agent did not see the preflight's board.md edit: %q", got)
+	}
+	if got := exec.results["fwd"]; !strings.Contains(got, `"rev": "abc"`) {
+		t.Fatalf("agent did not see the preflight's result.json edit:\n%s", got)
 	}
 
 	for id, want := range map[string]string{"fwd": "PASS", "skip": "SKIP", "pre-pass": "PASS", "pre-fail": "FAIL"} {
-		data, err := os.ReadFile(boardPath(repo, id))
+		r, err := readResult(resultFile(boardDir(repo, id)))
 		if err != nil {
-			t.Fatalf("board %s: %v", id, err)
+			t.Fatalf("result %s: %v", id, err)
 		}
-		if !strings.Contains(string(data), "\nverdict: "+want+"\n") {
-			t.Errorf("board %s should record verdict %s:\n%s", id, want, data)
+		if v, _ := r.str(resultVerdict); v != want {
+			t.Errorf("result %s should record verdict %s, got %q", id, want, v)
 		}
+	}
+	if got := readFile(t, resultFile(dir)); !strings.Contains(got, `"preflight": {`+"\n"+`    "rev": "abc"`) {
+		t.Fatalf("preflight state lost after the run:\n%s", got)
 	}
 }
 
@@ -512,7 +518,7 @@ tests:
 	}
 }
 
-func TestBoardPathsAreDistinctPerID(t *testing.T) {
+func TestBoardDirsAreDistinctPerID(t *testing.T) {
 	repo := t.TempDir()
 	ids := []string{"a/b", "a-b", "foo", "foo.next", "..", "."}
 	var rules []Rule
@@ -529,21 +535,25 @@ func TestBoardPathsAreDistinctPerID(t *testing.T) {
 			t.Fatalf("round %d: err=%v report=%+v", round, err, report)
 		}
 	}
-	boardDir := filepath.Join(repo, ".nl-test", "board")
+	root := filepath.Join(repo, ".nl-test", "board")
 	for i, id := range ids {
-		path := boardPath(repo, id)
-		if filepath.Dir(path) != boardDir {
-			t.Fatalf("board for %q escaped the board dir: %s", id, path)
+		dir := boardDir(repo, id)
+		if filepath.Dir(dir) != root {
+			t.Fatalf("board for %q escaped the board root: %s", id, dir)
 		}
-		got, err := os.ReadFile(path)
+		got, err := os.ReadFile(boardFile(dir))
 		want := fmt.Sprintf("mark-%d\nmark-%d\n", i, i)
-		if err != nil || !strings.HasSuffix(string(got), want) {
-			t.Errorf("board for %q = %q (err=%v), want body ending %q", id, got, err, want)
+		if err != nil || string(got) != want {
+			t.Errorf("board for %q = %q (err=%v), want %q", id, got, err, want)
+		}
+		entries, _ := os.ReadDir(dir)
+		if len(entries) != 2 {
+			t.Errorf("board dir for %q should hold only board.md and result.json, got %d entries", id, len(entries))
 		}
 	}
-	entries, _ := os.ReadDir(boardDir)
+	entries, _ := os.ReadDir(root)
 	if len(entries) != len(ids) {
-		t.Fatalf("expected %d boards and no leftover temp files, got %d", len(ids), len(entries))
+		t.Fatalf("expected %d board dirs and no leftovers, got %d", len(ids), len(entries))
 	}
 }
 

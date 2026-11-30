@@ -51,7 +51,7 @@ func (m *mockSessionExec) ExecuteWithSession(ctx context.Context, req ExecReques
 		m.boards = map[string]string{}
 	}
 	m.calls[req.Rule.ID]++
-	m.boards[req.Rule.ID] = req.BoardPath
+	m.boards[req.Rule.ID] = boardFile(req.BoardDir)
 	m.mu.Unlock()
 	defer func() {
 		m.mu.Lock()
@@ -123,7 +123,7 @@ func TestCompactSteerSentOnCrossingOnly(t *testing.T) {
 	if len(steers) != 2 {
 		t.Fatalf("expected 2 steers (two fresh crossings), got %d: %v", len(steers), steers)
 	}
-	want := fmt.Sprintf("Your context is now about 400 tokens, above the suggested 300. Consider running /compact; your progress is in the board %s.", exec.boards["compact"])
+	want := fmt.Sprintf("Your context is now about 400 tokens, above the suggested 300. Consider running /compact; your progress is in your board.md at %s.", exec.boards["compact"])
 	if steers[0] != want {
 		t.Fatalf("steer = %q, want %q", steers[0], want)
 	}

@@ -5,8 +5,8 @@ Natural-language test & rule verifier powered by coding agents, with parallel sc
 ## Features
 
 - **Markdown + YAML frontmatter** -> **YAML**: Write high-level architectural, behavioral, or acceptance tests in plain language (`nl-tests/**/*.nltest.yaml`).
-- **Scriptable preflights**: A per-test shell preflight decides `continue | pass | fail | skip`, receives the `--diff-base` diff, and can focus the agent by editing the test's board. Incremental policies live in the preflight, not in nl-test.
-- **Board file per test**: `.nl-test/board/<sha256 of id>.md` holds the verdict, preflight state, and the agent's working notes; the verdict is read only from the board, so it survives context compaction.
+- **Scriptable preflights**: A per-test shell preflight decides `continue | pass | fail | skip`, receives the `--diff-base` diff, and can focus the agent by editing the test's `board.md`. Incremental policies live in the preflight, not in nl-test.
+- **Board directory per test**: `.nl-test/board/<sha256 of id>/` holds `board.md`, the agent's free working notes, and `result.json`, the verdict and preflight state; the verdict is read only from `result.json`, so it survives context compaction.
 - **Parallel execution & worktree isolation**: One agent session per test, up to `--concurrency` at once, with optional per-test temporary `git worktree` isolation.
 - **CI integration**: Supports `text`, `json`, `junit` (JUnit XML), and `github` (`::error` annotations + `GITHUB_STEP_SUMMARY`) output formats.
 - **SessionMan (`sm`) native**: Built-in `SDKExecutor` dispatches tests through `github.com/ArcheMind/sessionman/sdk` and `sdk/session` across `pi`, `agy`, `claude`, and `codex`, with a live mid-turn steer suggesting `/compact` when a session crosses the suggested `--context-window`.
@@ -44,12 +44,14 @@ The command runs via `sh -c` in the workspace with these environment variables:
 
 - `NLTEST_DIFF_FILE`: path to the working-tree diff (including untracked files)
   against `--diff-base`; empty on a full run.
-- `NLTEST_BOARD_FILE`: absolute path to this test's board. The preflight may
-  edit it in place: keep its own state under the `preflight` front matter key
-  and add checklists to the Markdown body for the agent.
+- `NLTEST_BOARD_FILE`: absolute path to this test's `board.md`. The preflight
+  may append checklists to it for the agent.
+- `NLTEST_RESULT_FILE`: absolute path to this test's `result.json`. The
+  preflight may keep its own state under the `preflight` key.
 
-The agent records its work in the board and sets `verdict: PASS | FAIL` and
-`summary` in its front matter; nl-test never parses the agent's final message.
+The agent records its work in `board.md` and sets `verdict` (`"PASS"` or
+`"FAIL"`) and `summary` in `result.json`; nl-test never parses the agent's
+final message.
 Preflight stdout and stderr are diagnostics only. See
 [the protocol](PROTOCOL.md#2-schema-version-1) for the board lifecycle.
 
