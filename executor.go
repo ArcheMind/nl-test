@@ -8,46 +8,36 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 
 	smsdk "github.com/ArcheMind/sessionman/sdk"
 )
 
-// DimensionScore records one rubric criterion's score and feedback.
-type DimensionScore struct {
-	Name    string `json:"name"`
-	Weight  int    `json:"weight,omitempty"`
-	Score   int    `json:"score"`
-	Comment string `json:"comment,omitempty"`
-}
-
 // ExecRequest describes a single test verification task sent to an Executor.
 type ExecRequest struct {
-	Rule            Rule
-	RepoRoot        string
-	WorkDir         string
-	ContextFiles    []string
-	ReviewScope     []string
-	PreflightOutput string
-	Agent           string
-	Model           string
-	Mode            string
-	Prompt          string
-	OnLiveUsage     func(ContextUsage) `json:"-"`
+	Rule         Rule
+	RepoRoot     string
+	WorkDir      string
+	ContextFiles []string
+	ReviewScope  []string
+	BoardPath    string
+	Agent        string
+	Model        string
+	Mode         string
+	Prompt       string
+	OnLiveUsage  func(ContextUsage) `json:"-"`
 }
 
-// ExecResponse is the parsed outcome of executing a test.
+// ExecResponse is the outcome of executing a test. Executors report only
+// errors in Verdict; the runner reads PASS/FAIL from the board.
 type ExecResponse struct {
-	Verdict    Status           `json:"verdict"`
-	Score      *int             `json:"score,omitempty"`
-	Dimensions []DimensionScore `json:"dimensions,omitempty"`
-	Summary    string           `json:"summary"`
-	Evidence   []string         `json:"evidence,omitempty"`
-	Raw        string           `json:"raw,omitempty"`
-	SessionID  string           `json:"session_id,omitempty"`
-	ProcessPID int              `json:"process_pid,omitempty"`
-	Usage      ContextUsage     `json:"usage,omitempty"`
+	Verdict    Status       `json:"verdict"`
+	Summary    string       `json:"summary"`
+	Evidence   []string     `json:"evidence,omitempty"`
+	Text       string       `json:"text,omitempty"`
+	SessionID  string       `json:"session_id,omitempty"`
+	ProcessPID int          `json:"process_pid,omitempty"`
+	Usage      ContextUsage `json:"usage,omitempty"`
 }
 
 // Executor runs a natural-language verification prompt against a workspace.
@@ -123,24 +113,20 @@ func (e SDKExecutor) Execute(ctx context.Context, req ExecRequest) (ExecResponse
 		rawLines = append(rawLines, line)
 	}
 	res, err := smsdk.RunTurn(ctx, turn)
-	raw := strings.Join(rawLines, "\n")
 	if err != nil {
-		return ExecResponse{Verdict: StatusError, Summary: err.Error(), Raw: raw, SessionID: res.SessionID}, err
+		return ExecResponse{Verdict: StatusError, Summary: err.Error(), Text: res.Text, SessionID: res.SessionID}, err
 	}
 	if res.Cancelled {
-		return ExecResponse{Verdict: StatusError, Summary: "agent turn cancelled", Raw: raw, SessionID: res.SessionID}, fmt.Errorf("%s turn cancelled", agent)
+		return ExecResponse{Verdict: StatusError, Summary: "agent turn cancelled", Text: res.Text, SessionID: res.SessionID}, fmt.Errorf("%s turn cancelled", agent)
 	}
 	if res.Failure != "" {
-		return ExecResponse{Verdict: StatusError, Summary: res.Failure, Raw: raw, SessionID: res.SessionID}, fmt.Errorf("%s turn failed: %s", agent, res.Failure)
+		return ExecResponse{Verdict: StatusError, Summary: res.Failure, Text: res.Text, SessionID: res.SessionID}, fmt.Errorf("%s turn failed: %s", agent, res.Failure)
 	}
-	text := strings.TrimSpace(res.Text)
-	if text == "" {
-		text = extractTextFromOutput(raw)
-	}
-	resp := parseVerdict(text, req.Rule.Judgment)
-	resp.SessionID = res.SessionID
-	resp.Usage = resolveNativeContextUsage(agent, rawLines, res.Usage)
-	return resp, nil
+	return ExecResponse{
+		Text:      res.Text,
+		SessionID: res.SessionID,
+		Usage:     resolveNativeContextUsage(agent, rawLines, res.Usage),
+	}, nil
 }
 
 // SMExecutor invokes SessionMan (`sm`) to run an agent non-interactively.
@@ -191,19 +177,15 @@ func (e SMExecutor) execAgentExec(ctx context.Context, bin, agent string, req Ex
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
-
-	output := extractTextFromOutput(stdout.String())
-	if output == "" {
-		output = strings.TrimSpace(stdout.String())
-	}
+	logf("sm_exec rule=%s args=%q stdout=%q stderr=%q err=%v", req.Rule.ID, args, stdout.String(), stderr.String(), err)
 	if err != nil {
 		errMsg := strings.TrimSpace(stderr.String())
 		if errMsg == "" {
 			errMsg = err.Error()
 		}
-		return ExecResponse{Verdict: StatusError, Summary: errMsg, Raw: stdout.String()}, fmt.Errorf("sm agent exec %s: %s", agent, errMsg)
+		return ExecResponse{Verdict: StatusError, Summary: errMsg, Text: stdout.String()}, fmt.Errorf("sm agent exec %s: %s", agent, errMsg)
 	}
-	return parseVerdict(output, req.Rule.Judgment), nil
+	return ExecResponse{Text: stdout.String()}, nil
 }
 
 func (e SMExecutor) execSessionContinue(ctx context.Context, bin, agent string, req ExecRequest) (ExecResponse, error) {
@@ -241,35 +223,26 @@ func (e SMExecutor) execSessionContinue(ctx context.Context, bin, agent string, 
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err = cmd.Run()
+	logf("sm_exec rule=%s args=%q stdout=%q stderr=%q err=%v", req.Rule.ID, args, stdout.String(), stderr.String(), err)
 	if err != nil {
 		errMsg := strings.TrimSpace(stderr.String())
 		if errMsg == "" {
 			errMsg = err.Error()
 		}
-		return ExecResponse{Verdict: StatusError, Summary: errMsg, Raw: stdout.String()}, fmt.Errorf("sm session continue %s: %s", agent, errMsg)
+		return ExecResponse{Verdict: StatusError, Summary: errMsg, Text: stdout.String()}, fmt.Errorf("sm session continue %s: %s", agent, errMsg)
 	}
-
-	output := extractTextFromContinueJSON(stdout.String())
-	if output == "" {
-		output = strings.TrimSpace(stdout.String())
-	}
-	return parseVerdict(output, req.Rule.Judgment), nil
+	return ExecResponse{Text: stdout.String()}, nil
 }
 
 // DryRunExecutor simulates execution without calling an external agent.
 type DryRunExecutor struct{}
 
 func (DryRunExecutor) Execute(_ context.Context, req ExecRequest) (ExecResponse, error) {
-	resp := ExecResponse{
+	return ExecResponse{
 		Verdict: StatusPass,
 		Summary: fmt.Sprintf("dry-run: would verify %q (isolation=%s, mode=%s) using %s",
 			req.Rule.ID, req.Rule.Isolation, req.Rule.Judgment.Mode, req.Agent),
-	}
-	if req.Rule.Judgment.Mode == JudgmentRubric {
-		s := req.Rule.Judgment.MinScore
-		resp.Score = &s
-	}
-	return resp, nil
+	}, nil
 }
 
 // BuildPrompt formats the natural-language specification and context for the agent.
@@ -280,7 +253,7 @@ func BuildPrompt(req ExecRequest) string {
 	b.WriteString("You are verifying a project test/rule in a repository.\n")
 	b.WriteString("Inspect the repository in the workspace and verify the specification below.\n")
 	if rule.Isolation == IsolationReadOnly {
-		b.WriteString("Do NOT modify repository files.\n")
+		b.WriteString("Do NOT modify repository files; write only to your board file.\n")
 	}
 	b.WriteString("\n")
 	fmt.Fprintf(&b, "Test ID: %s\n", rule.ID)
@@ -328,243 +301,20 @@ func BuildPrompt(req ExecRequest) string {
 		}
 	}
 
-	if strings.TrimSpace(req.PreflightOutput) != "" {
-		b.WriteString("\n## Preflight Output\nVerbatim stdout of this test's preflight command:\n\n")
-		b.WriteString(req.PreflightOutput)
-		if !strings.HasSuffix(req.PreflightOutput, "\n") {
-			b.WriteString("\n")
-		}
-	}
-
 	b.WriteString("\n## Specification\n\n")
 	b.WriteString(rule.Body)
 
 	if rule.Judgment.Mode == JudgmentRubric {
 		b.WriteString("\n\n## Rubric Scoring Criteria\n")
-		fmt.Fprintf(&b, "Pass threshold: score >= %d (0-100)\n", rule.Judgment.MinScore)
+		fmt.Fprintf(&b, "Score each criterion 0-100. The verdict is PASS iff the weighted score >= %d.\n", rule.Judgment.MinScore)
 		for _, c := range rule.Judgment.Criteria {
 			fmt.Fprintf(&b, "- %s (weight %d): %s\n", c.Name, c.Weight, c.Desc)
 		}
-		b.WriteString("\n## Required Output Format\n")
-		b.WriteString("At the very end of your response, output a single JSON block:\n")
-		b.WriteString("```json\n")
-		b.WriteString(`{"verdict":"PASS","score":90,"dimensions":[{"name":"criterion","score":90,"comment":"..."}],"summary":"one-line explanation","evidence":["file:line or command output"]}`)
-		b.WriteString("\n```\n")
-		return b.String()
 	}
 
-	b.WriteString("\n\n## Required Output Format\n")
-	b.WriteString("At the very end of your response, output a single JSON block:\n")
-	b.WriteString("```json\n")
-	b.WriteString(`{"verdict":"PASS","summary":"one-line explanation","evidence":["file:line or command output"]}`)
-	b.WriteString("\n```\n")
-	b.WriteString(`Use "PASS" if the specification is satisfied or "FAIL" if any violation is found.`)
-	b.WriteString("\n")
+	b.WriteString("\n\n## Board\n\n")
+	fmt.Fprintf(&b, "Board file: %s\n\n", req.BoardPath)
+	b.WriteString("The board is your working record for this test: keep your plan, checklist and findings in its Markdown body as you work. After a context compaction, re-read the board to resume.\n\n")
+	b.WriteString("Before you finish, set `verdict` and `summary` in the board's YAML front matter: `verdict: PASS` if the specification is satisfied or `verdict: FAIL` if any violation is found, and `summary` as a one-line explanation.\n")
 	return b.String()
-}
-
-var jsonFenceRe = regexp.MustCompile("(?s)```(?:json)?\\s*(\\{.*?\\})\\s*```")
-
-func parseVerdict(raw string, judgment Judgment) ExecResponse {
-	trimmed := strings.TrimSpace(raw)
-	matches := jsonFenceRe.FindAllStringSubmatch(trimmed, -1)
-	for i := len(matches) - 1; i >= 0; i-- {
-		if resp, ok := decodeVerdictJSON([]byte(matches[i][1]), trimmed, judgment); ok {
-			return resp
-		}
-	}
-	if resp, ok := decodeVerdictJSON([]byte(trimmed), trimmed, judgment); ok {
-		return resp
-	}
-
-	upper := strings.ToUpper(trimmed)
-	if strings.Contains(upper, "VERDICT: PASS") {
-		return ExecResponse{Verdict: StatusPass, Summary: firstNonEmptyLine(trimmed), Raw: trimmed}
-	}
-	if strings.Contains(upper, "VERDICT: FAIL") {
-		return ExecResponse{Verdict: StatusFail, Summary: firstNonEmptyLine(trimmed), Raw: trimmed}
-	}
-	return ExecResponse{
-		Verdict: StatusError,
-		Summary: "agent response did not contain a structured PASS/FAIL verdict",
-		Raw:     trimmed,
-	}
-}
-
-func decodeVerdictJSON(data []byte, raw string, judgment Judgment) (ExecResponse, bool) {
-	var parsed struct {
-		Verdict    string           `json:"verdict"`
-		Score      *int             `json:"score"`
-		Dimensions []DimensionScore `json:"dimensions"`
-		Summary    string           `json:"summary"`
-		Evidence   []string         `json:"evidence"`
-	}
-	if json.Unmarshal(data, &parsed) != nil {
-		return ExecResponse{}, false
-	}
-
-	if judgment.Mode == JudgmentRubric {
-		score := computeRubricScore(parsed.Score, parsed.Dimensions, judgment.Criteria)
-		if score == nil && parsed.Verdict == "" {
-			return ExecResponse{}, false
-		}
-		verdict := normalizeVerdict(parsed.Verdict)
-		if score != nil {
-			if *score >= judgment.MinScore {
-				verdict = StatusPass
-			} else {
-				verdict = StatusFail
-			}
-		}
-		if verdict == "" {
-			return ExecResponse{}, false
-		}
-		return ExecResponse{
-			Verdict:    verdict,
-			Score:      score,
-			Dimensions: parsed.Dimensions,
-			Summary:    parsed.Summary,
-			Evidence:   parsed.Evidence,
-			Raw:        raw,
-		}, true
-	}
-
-	status := normalizeVerdict(parsed.Verdict)
-	if status == "" {
-		return ExecResponse{}, false
-	}
-	return ExecResponse{
-		Verdict:    status,
-		Score:      parsed.Score,
-		Dimensions: parsed.Dimensions,
-		Summary:    parsed.Summary,
-		Evidence:   parsed.Evidence,
-		Raw:        raw,
-	}, true
-}
-
-func computeRubricScore(explicit *int, dims []DimensionScore, criteria []Criterion) *int {
-	if len(dims) > 0 && len(criteria) > 0 {
-		weights := make(map[string]int, len(criteria))
-		for _, c := range criteria {
-			weights[c.Name] = c.Weight
-		}
-		totalWeight := 0
-		weightedSum := 0
-		for _, d := range dims {
-			w := d.Weight
-			if w <= 0 {
-				w = weights[d.Name]
-			}
-			if w <= 0 {
-				w = 1
-			}
-			totalWeight += w
-			weightedSum += d.Score * w
-		}
-		if totalWeight > 0 {
-			val := weightedSum / totalWeight
-			return &val
-		}
-	}
-	return explicit
-}
-
-func normalizeVerdict(v string) Status {
-	switch strings.ToUpper(strings.TrimSpace(v)) {
-	case "PASS", "PASSED", "OK":
-		return StatusPass
-	case "FAIL", "FAILED":
-		return StatusFail
-	default:
-		return ""
-	}
-}
-
-func firstNonEmptyLine(s string) string {
-	for _, line := range strings.Split(s, "\n") {
-		if t := strings.TrimSpace(line); t != "" {
-			return t
-		}
-	}
-	return ""
-}
-
-func extractTextFromOutput(raw string) string {
-	var texts []string
-	for _, line := range strings.Split(raw, "\n") {
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "{") {
-			continue
-		}
-		var obj map[string]any
-		if json.Unmarshal([]byte(line), &obj) != nil {
-			continue
-		}
-		if msg, ok := obj["message"].(map[string]any); ok {
-			if role, _ := msg["role"].(string); role == "assistant" {
-				if t := collectContentText(msg["content"]); t != "" {
-					texts = append(texts, t)
-				}
-			}
-		}
-		if item, ok := obj["item"].(map[string]any); ok {
-			if itemType, _ := item["type"].(string); itemType == "agent_message" {
-				if t, ok := item["text"].(string); ok && t != "" {
-					texts = append(texts, t)
-				}
-			}
-		}
-		if obj["type"] == "result" {
-			if t, ok := obj["result"].(string); ok && t != "" {
-				texts = append(texts, t)
-			}
-		}
-		if t, ok := obj["text"].(string); ok && t != "" {
-			texts = append(texts, t)
-		}
-	}
-	if len(texts) > 0 {
-		return strings.Join(texts, "\n")
-	}
-	return ""
-}
-
-func extractTextFromContinueJSON(raw string) string {
-	var envelope struct {
-		Messages []struct {
-			Role    string `json:"role"`
-			Content any    `json:"content"`
-		} `json:"messages"`
-	}
-	if json.Unmarshal([]byte(raw), &envelope) == nil && len(envelope.Messages) > 0 {
-		for i := len(envelope.Messages) - 1; i >= 0; i-- {
-			if envelope.Messages[i].Role == "assistant" {
-				if t := collectContentText(envelope.Messages[i].Content); t != "" {
-					return t
-				}
-			}
-		}
-	}
-	return extractTextFromOutput(raw)
-}
-
-func collectContentText(content any) string {
-	switch v := content.(type) {
-	case string:
-		return v
-	case []any:
-		var parts []string
-		for _, item := range v {
-			if block, ok := item.(map[string]any); ok {
-				if block["type"] == "text" {
-					if t, ok := block["text"].(string); ok && t != "" {
-						parts = append(parts, t)
-					}
-				}
-			}
-		}
-		return strings.Join(parts, "\n")
-	}
-	return ""
 }

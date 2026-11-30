@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -71,19 +72,8 @@ done
 	if err != nil {
 		t.Fatalf("SDKExecutor.Execute failed: %v", err)
 	}
-	if resp.Verdict != StatusPass {
-		t.Fatalf("got verdict=%s summary=%q, want PASS", resp.Verdict, resp.Summary)
-	}
-}
-
-func TestExtractTextFromOutputFormats(t *testing.T) {
-	codexOut := `{"type":"item.completed","item":{"type":"agent_message","text":"VERDICT: PASS"}}`
-	if got := extractTextFromOutput(codexOut); got != "VERDICT: PASS" {
-		t.Fatalf("codex extract got %q", got)
-	}
-	claudeOut := `{"type":"result","result":"VERDICT: PASS"}`
-	if got := extractTextFromOutput(claudeOut); got != "VERDICT: PASS" {
-		t.Fatalf("claude extract got %q", got)
+	if resp.Verdict != "" || !strings.Contains(resp.Text, "VERDICT: PASS") {
+		t.Fatalf("executor must not judge, only relay text: verdict=%q text=%q", resp.Verdict, resp.Text)
 	}
 }
 

@@ -36,18 +36,9 @@ func writeTextReport(w io.Writer, report Report) error {
 		if res.Status == StatusSkip {
 			detail = res.SkipReason
 		}
-		scoreSuffix := ""
-		if res.Score != nil {
-			scoreSuffix = fmt.Sprintf(", score=%d", *res.Score)
-		}
-		if _, err := fmt.Fprintf(w, "[%-5s] %s (%dms%s) — %s\n",
-			res.Status, res.RuleID, res.DurationMS, scoreSuffix, detail); err != nil {
+		if _, err := fmt.Fprintf(w, "[%-5s] %s (%dms) — %s\n",
+			res.Status, res.RuleID, res.DurationMS, detail); err != nil {
 			return err
-		}
-		for _, dim := range res.Dimensions {
-			if _, err := fmt.Fprintf(w, "        dimension %s: %d (%s)\n", dim.Name, dim.Score, dim.Comment); err != nil {
-				return err
-			}
 		}
 		for _, ev := range res.Evidence {
 			if _, err := fmt.Fprintf(w, "        evidence: %s\n", ev); err != nil {
@@ -152,21 +143,17 @@ func writeGitHubOutputs(w io.Writer, report Report) error {
 	b.WriteString("### NL Test Results\n\n")
 	fmt.Fprintf(&b, "- Total: %d | Passed: %d | Failed: %d | Skipped: %d | Errors: %d\n\n",
 		report.Total, report.Passed, report.Failed, report.Skipped, report.Errors)
-	b.WriteString("| Test | Status | Score | Duration | Summary |\n")
-	b.WriteString("| --- | --- | ---: | ---: | --- |\n")
+	b.WriteString("| Test | Status | Duration | Summary |\n")
+	b.WriteString("| --- | --- | ---: | --- |\n")
 	for _, res := range report.Results {
 		detail := res.Summary
 		if res.Status == StatusSkip {
 			detail = res.SkipReason
 		}
-		scoreStr := "—"
-		if res.Score != nil {
-			scoreStr = fmt.Sprintf("%d", *res.Score)
-		}
 		detail = strings.ReplaceAll(detail, "|", "\\|")
 		detail = strings.ReplaceAll(detail, "\n", " ")
-		fmt.Fprintf(&b, "| `%s` | %s | %s | %dms | %s |\n",
-			res.RuleID, res.Status, scoreStr, res.DurationMS, detail)
+		fmt.Fprintf(&b, "| `%s` | %s | %dms | %s |\n",
+			res.RuleID, res.Status, res.DurationMS, detail)
 	}
 	f, err := os.OpenFile(summaryPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {

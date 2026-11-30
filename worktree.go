@@ -54,7 +54,7 @@ func writeDiffFile(repoRoot, baseRef string) (string, error) {
 	}
 	diff.Write(tracked)
 
-	// nl-test's own state under .nl-test/ is not a project change.
+	// nl-test's own boards under .nl-test/ are not a project change.
 	untracked, err := runGit(repoRoot, false, "ls-files", "-z", "--others", "--exclude-standard", "--", ".", ":(exclude).nl-test")
 	if err != nil {
 		return "", err

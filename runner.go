@@ -3,8 +3,6 @@ package nltest
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"os"
 	"os/exec"
@@ -27,19 +25,17 @@ const (
 
 // Result holds the execution outcome for one test.
 type Result struct {
-	PreflightDiagnostics string           `json:"preflight_diagnostics,omitempty"`
-	RuleID               string           `json:"rule_id"`
-	Title                string           `json:"title"`
-	RulePath             string           `json:"rule_path"`
-	Status               Status           `json:"status"`
-	Score                *int             `json:"score,omitempty"`
-	Dimensions           []DimensionScore `json:"dimensions,omitempty"`
-	Summary              string           `json:"summary,omitempty"`
-	Evidence             []string         `json:"evidence,omitempty"`
-	SkipReason           string           `json:"skip_reason,omitempty"`
-	Agent                string           `json:"agent,omitempty"`
-	Duration             time.Duration    `json:"duration_ns"`
-	DurationMS           int64            `json:"duration_ms"`
+	PreflightDiagnostics string        `json:"preflight_diagnostics,omitempty"`
+	RuleID               string        `json:"rule_id"`
+	Title                string        `json:"title"`
+	RulePath             string        `json:"rule_path"`
+	Status               Status        `json:"status"`
+	Summary              string        `json:"summary,omitempty"`
+	Evidence             []string      `json:"evidence,omitempty"`
+	SkipReason           string        `json:"skip_reason,omitempty"`
+	Agent                string        `json:"agent,omitempty"`
+	Duration             time.Duration `json:"duration_ns"`
+	DurationMS           int64         `json:"duration_ms"`
 }
 
 // Report aggregates results across all tests in a run.
@@ -303,12 +299,12 @@ func (r *Runner) executeOne(ctx context.Context, rule Rule, groupMu *sync.Mutex)
 	start := time.Now()
 	resultAgent := agent
 	var preflightDiagnostics string
-	state := r.statePaths(rule.ID)
+	decidedByPreflight := false
+	var board *boardRun
 
 	executeIn := func(workDir string) (ExecResponse, error) {
-		var preflightStdout string
 		if rule.Preflight != nil && !r.cfg.DryRun {
-			action, out, preErr := r.runPreflight(ruleCtx, workDir, rule, &state)
+			action, out, preErr := r.runPreflight(ruleCtx, workDir, rule, board.path)
 			preflightDiagnostics = out.Stderr
 			if preErr != nil {
 				resultAgent = "preflight"
@@ -316,20 +312,19 @@ func (r *Runner) executeOne(ctx context.Context, rule Rule, groupMu *sync.Mutex)
 			}
 			switch action {
 			case PreflightPass:
-				resultAgent = "preflight"
+				resultAgent, decidedByPreflight = "preflight", true
 				return ExecResponse{Verdict: StatusPass, Summary: "preflight passed"}, nil
 			case PreflightFail:
-				resultAgent = "preflight"
+				resultAgent, decidedByPreflight = "preflight", true
 				return ExecResponse{
 					Verdict:  StatusFail,
 					Summary:  "preflight failed",
 					Evidence: tailLines(strings.TrimSpace(out.Stdout+"\n"+out.Stderr), 20),
 				}, nil
 			case PreflightSkip:
-				resultAgent = "preflight"
+				resultAgent, decidedByPreflight = "preflight", true
 				return ExecResponse{Verdict: StatusSkip, Summary: "preflight skipped"}, nil
 			}
-			preflightStdout = out.Stdout
 		}
 
 		contextFiles, err := resolveContextFiles(r.cfg.RepoRoot, rule.Context)
@@ -344,41 +339,39 @@ func (r *Runner) executeOne(ctx context.Context, rule Rule, groupMu *sync.Mutex)
 			}
 		}
 		req := ExecRequest{
-			Rule:            rule,
-			RepoRoot:        r.cfg.RepoRoot,
-			WorkDir:         workDir,
-			ContextFiles:    contextFiles,
-			ReviewScope:     reviewScope,
-			PreflightOutput: preflightStdout,
-			Agent:           agent,
-			Model:           model,
-			Mode:            mode,
+			Rule:         rule,
+			RepoRoot:     r.cfg.RepoRoot,
+			WorkDir:      workDir,
+			ContextFiles: contextFiles,
+			ReviewScope:  reviewScope,
+			Agent:        agent,
+			Model:        model,
+			Mode:         mode,
 		}
 
 		runs := rule.Judgment.Runs
 		if runs < 1 || r.cfg.DryRun {
 			runs = 1
 		}
-		attempts := make([]ExecResponse, 0, runs)
-		for k := 0; k < runs; k++ {
-			resp, err := r.runAgent(ruleCtx, req)
-			if err != nil || resp.Verdict == StatusError {
-				if err == nil {
-					err = fmt.Errorf("%s", resp.Summary)
-				}
-				return resp, err
+		if runs == 1 {
+			if board != nil {
+				req.BoardPath = board.path
 			}
-			attempts = append(attempts, resp)
+			return r.runAgent(ruleCtx, req)
 		}
-		if len(attempts) == 1 {
-			return attempts[0], nil
-		}
-		return aggregateResponses(attempts, rule.Judgment), nil
+		return r.runAgentRepeated(ruleCtx, req, runs, board.path)
 	}
 
 	var resp ExecResponse
 	var err error
+	if !r.cfg.DryRun {
+		board, err = beginBoard(boardPath(r.cfg.RepoRoot, rule.ID), rule)
+		if err != nil {
+			resp = ExecResponse{Verdict: StatusError, Summary: err.Error()}
+		}
+	}
 	switch {
+	case err != nil:
 	case rule.Isolation == IsolationWorktree && !r.cfg.DryRun:
 		err = withWorktree(r.cfg.RepoRoot, rule.ID, func(workDir string) error {
 			var execErr error
@@ -403,9 +396,16 @@ func (r *Runner) executeOne(ctx context.Context, rule Rule, groupMu *sync.Mutex)
 			summary = err.Error()
 		}
 	}
-	if stateErr := state.settle(status); stateErr != nil {
-		status = StatusError
-		summary = stateErr.Error()
+	if board != nil && status != StatusError && decidedByPreflight {
+		if recErr := board.record(status); recErr != nil {
+			status = StatusError
+			summary = recErr.Error()
+		}
+	}
+	if board != nil && status == StatusError {
+		if restoreErr := board.restore(); restoreErr != nil {
+			summary += "; " + restoreErr.Error()
+		}
 	}
 	elapsed := time.Since(start)
 	result := Result{
@@ -414,8 +414,6 @@ func (r *Runner) executeOne(ctx context.Context, rule Rule, groupMu *sync.Mutex)
 		Title:                rule.Title,
 		RulePath:             rule.Path,
 		Status:               status,
-		Score:                resp.Score,
-		Dimensions:           resp.Dimensions,
 		Summary:              summary,
 		Evidence:             resp.Evidence,
 		Agent:                resultAgent,
@@ -426,6 +424,43 @@ func (r *Runner) executeOne(ctx context.Context, rule Rule, groupMu *sync.Mutex)
 		result.SkipReason = summary
 	}
 	return result
+}
+
+// runAgentRepeated gives every run its own copy of the post-preflight board,
+// then persists the first copy carrying the merged verdict.
+func (r *Runner) runAgentRepeated(ctx context.Context, req ExecRequest, runs int, path string) (ExecResponse, error) {
+	src, err := os.ReadFile(path)
+	if err != nil {
+		return ExecResponse{Verdict: StatusError, Summary: err.Error()}, err
+	}
+	dir, err := os.MkdirTemp(filepath.Dir(path), ".runs-*")
+	if err != nil {
+		return ExecResponse{Verdict: StatusError, Summary: err.Error()}, err
+	}
+	defer os.RemoveAll(dir)
+
+	attempts := make([]ExecResponse, 0, runs)
+	var first string
+	for k := 1; k <= runs; k++ {
+		copyPath := filepath.Join(dir, fmt.Sprintf("run-%d.md", k))
+		if err := os.WriteFile(copyPath, src, 0o644); err != nil {
+			return ExecResponse{Verdict: StatusError, Summary: err.Error()}, err
+		}
+		if k == 1 {
+			first = copyPath
+		}
+		req.BoardPath = copyPath
+		resp, err := r.runAgent(ctx, req)
+		if err != nil {
+			return resp, err
+		}
+		attempts = append(attempts, resp)
+	}
+	merged := aggregateResponses(attempts, req.Rule.Judgment)
+	if err := copyBoardWithVerdict(first, path, merged.Verdict); err != nil {
+		return ExecResponse{Verdict: StatusError, Summary: err.Error()}, err
+	}
+	return merged, nil
 }
 
 func (r *Runner) repoRelative(paths []string) ([]string, error) {
@@ -446,73 +481,20 @@ func (r *Runner) repoRelative(paths []string) ([]string, error) {
 
 // Preflight environment contract; see PROTOCOL.md.
 const (
-	EnvDiffFile = "NLTEST_DIFF_FILE"
-	EnvStateIn  = "NLTEST_STATE_IN"
-	EnvStateOut = "NLTEST_STATE_OUT"
+	EnvDiffFile  = "NLTEST_DIFF_FILE"
+	EnvBoardFile = "NLTEST_BOARD_FILE"
 )
-
-type statePaths struct {
-	in     string
-	outDir string
-	out    string
-}
-
-// statePaths keys state by a hash of the test id so any id maps to a distinct,
-// safe file name.
-func (r *Runner) statePaths(ruleID string) statePaths {
-	sum := sha256.Sum256([]byte(ruleID))
-	return statePaths{in: filepath.Join(r.cfg.RepoRoot, ".nl-test", "state", hex.EncodeToString(sum[:]))}
-}
-
-// prepare creates a fresh private directory for NLTEST_STATE_OUT next to the
-// state file, so the final rename stays on one filesystem and is atomic.
-func (s *statePaths) prepare() error {
-	dir := filepath.Dir(s.in)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	outDir, err := os.MkdirTemp(dir, ".out-*")
-	if err != nil {
-		return err
-	}
-	s.outDir = outDir
-	s.out = filepath.Join(outDir, "state")
-	return nil
-}
-
-// settle persists the preflight's new state only for PASS and SKIP: a FAIL or
-// ERROR means the input was not verified, so the next run must see it again.
-func (s statePaths) settle(status Status) error {
-	if s.outDir == "" {
-		return nil
-	}
-	defer os.RemoveAll(s.outDir)
-	if status != StatusPass && status != StatusSkip {
-		return nil
-	}
-	if _, err := os.Stat(s.out); os.IsNotExist(err) {
-		return nil
-	}
-	if err := os.Rename(s.out, s.in); err != nil {
-		return fmt.Errorf("persist preflight state: %w", err)
-	}
-	return nil
-}
 
 type preflightOutput struct {
 	Stdout string
 	Stderr string
 }
 
-func (r *Runner) runPreflight(ctx context.Context, workDir string, rule Rule, state *statePaths) (PreflightAction, preflightOutput, error) {
+func (r *Runner) runPreflight(ctx context.Context, workDir string, rule Rule, board string) (PreflightAction, preflightOutput, error) {
 	p := *rule.Preflight
-	if err := state.prepare(); err != nil {
-		return PreflightFail, preflightOutput{}, err
-	}
 	env := []string{
 		EnvDiffFile + "=" + r.diffFile,
-		EnvStateIn + "=" + state.in,
-		EnvStateOut + "=" + state.out,
+		EnvBoardFile + "=" + board,
 	}
 	cmd := exec.CommandContext(ctx, "sh", "-c", p.Run)
 	cmd.Dir = workDir
@@ -536,28 +518,9 @@ func (r *Runner) runPreflight(ctx context.Context, workDir string, rule Rule, st
 	return action, out, nil
 }
 
+// aggregateResponses merges verdicts; rubric runs carry only PASS/FAIL, so
+// median and majority both take the majority verdict.
 func aggregateResponses(attempts []ExecResponse, j Judgment) ExecResponse {
-	if j.Mode == JudgmentRubric {
-		var scores []int
-		for _, a := range attempts {
-			if a.Score != nil {
-				scores = append(scores, *a.Score)
-			}
-		}
-		if len(scores) > 0 {
-			sort.Ints(scores)
-			median := scores[len(scores)/2]
-			verdict := StatusFail
-			if median >= j.MinScore {
-				verdict = StatusPass
-			}
-			rep := attempts[len(attempts)/2]
-			rep.Score = &median
-			rep.Verdict = verdict
-			return rep
-		}
-	}
-
 	passes := 0
 	fails := 0
 	for _, a := range attempts {

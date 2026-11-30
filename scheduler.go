@@ -15,7 +15,8 @@ const (
 	DefaultContextWindow = 25000
 )
 
-const compactSteerFormat = "Your context is now about %d tokens, above the suggested %d. Consider running /compact before you continue."
+// The steer must never start with "/" or the agent would run it as a command.
+const compactSteerFormat = "Your context is now about %d tokens, above the suggested %d. Consider running /compact; your progress is in the board %s."
 
 // compactNudge detects fresh upward crossings of the suggested context length.
 type compactNudge struct {
@@ -62,7 +63,7 @@ func (r *Runner) runAgent(ctx context.Context, req ExecRequest) (ExecResponse, e
 		steers  sync.WaitGroup
 	)
 	steer := func(s SteerableSession, u ContextUsage) {
-		msg := fmt.Sprintf(compactSteerFormat, u.Tokens, r.cfg.ContextWindow)
+		msg := fmt.Sprintf(compactSteerFormat, u.Tokens, r.cfg.ContextWindow, req.BoardPath)
 		steers.Add(1)
 		go func() {
 			defer steers.Done()
@@ -119,7 +120,21 @@ func (r *Runner) runAgent(ctx context.Context, req ExecRequest) (ExecResponse, e
 		resp.Verdict = StatusError
 		resp.Summary = err.Error()
 	}
-	logf("agent_end rule=%s pid=%d session=%q usage=%d source=%q available=%v verdict=%s err=%v",
-		req.Rule.ID, resp.ProcessPID, resp.SessionID, resp.Usage.Tokens, resp.Usage.Source, resp.Usage.Available, resp.Verdict, err)
-	return resp, err
+	logf("agent_end rule=%s pid=%d session=%q usage=%d source=%q available=%v text=%q err=%v",
+		req.Rule.ID, resp.ProcessPID, resp.SessionID, resp.Usage.Tokens, resp.Usage.Source, resp.Usage.Available, resp.Text, err)
+	if err != nil || r.cfg.DryRun {
+		return resp, err
+	}
+	// The board is the only verdict source: the final message can be replaced
+	// by a later turn (e.g. one triggered by the compact steer).
+	verdict, summary, boardErr := readBoardVerdict(req.BoardPath)
+	if boardErr != nil {
+		resp.Verdict = StatusError
+		resp.Summary = boardErr.Error()
+		return resp, boardErr
+	}
+	resp.Verdict = verdict
+	resp.Summary = summary
+	logf("agent_verdict rule=%s board=%q verdict=%s summary=%q", req.Rule.ID, req.BoardPath, verdict, summary)
+	return resp, nil
 }

@@ -12,8 +12,9 @@ cannot judge does not stand in for their expectation.
 
 Keep the Agent's review focused on the evidence needed to judge that expectation.
 Unrelated scanning increases cost without strengthening the judgment. When a
-test needs focus or incremental runs, give it a preflight: its stdout reaches
-the Agent verbatim, and it receives the diff and its own persisted state.
+test needs focus or incremental runs, give it a preflight: it receives the diff
+and the test's board file, where it keeps its own state and leaves notes or a
+checklist for the Agent. The Agent records its work and verdict in that board.
 
 Project meta tests express the project's rules for its test definitions.
 

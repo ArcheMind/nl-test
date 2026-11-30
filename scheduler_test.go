@@ -29,6 +29,7 @@ type mockSessionExec struct {
 	active    int
 	maxActive int
 	calls     map[string]int
+	boards    map[string]string
 	steers    map[string][]string
 	hold      time.Duration
 	preStart  []int
@@ -47,8 +48,10 @@ func (m *mockSessionExec) ExecuteWithSession(ctx context.Context, req ExecReques
 	}
 	if m.calls == nil {
 		m.calls = map[string]int{}
+		m.boards = map[string]string{}
 	}
 	m.calls[req.Rule.ID]++
+	m.boards[req.Rule.ID] = req.BoardPath
 	m.mu.Unlock()
 	defer func() {
 		m.mu.Lock()
@@ -71,7 +74,7 @@ func (m *mockSessionExec) ExecuteWithSession(ctx context.Context, req ExecReques
 	if m.onReq != nil {
 		resp, err = m.onReq(ctx, req)
 	}
-	return resp, err
+	return agentWritesBoard(req, resp, err)
 }
 
 func agentRule(id string) Rule {
@@ -120,9 +123,13 @@ func TestCompactSteerSentOnCrossingOnly(t *testing.T) {
 	if len(steers) != 2 {
 		t.Fatalf("expected 2 steers (two fresh crossings), got %d: %v", len(steers), steers)
 	}
+	want := fmt.Sprintf("Your context is now about 400 tokens, above the suggested 300. Consider running /compact; your progress is in the board %s.", exec.boards["compact"])
+	if steers[0] != want {
+		t.Fatalf("steer = %q, want %q", steers[0], want)
+	}
 	for _, s := range steers {
-		if !strings.Contains(s, "/compact") || !strings.Contains(s, "300") {
-			t.Fatalf("unexpected steer message: %q", s)
+		if strings.HasPrefix(s, "/") {
+			t.Fatalf("steer must not look like a slash command: %q", s)
 		}
 	}
 	if exec.calls["compact"] != 1 {

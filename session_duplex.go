@@ -46,10 +46,10 @@ type turnSink struct {
 	liveSID   string
 }
 
-func (s *turnSink) snapshot() (raw string, lines []string, usage ContextUsage, sid string) {
+func (s *turnSink) snapshot() (lines []string, usage ContextUsage, sid string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return strings.Join(s.rawLines, "\n"), append([]string(nil), s.rawLines...), s.liveUsage, s.liveSID
+	return append([]string(nil), s.rawLines...), s.liveUsage, s.liveSID
 }
 
 type sdkSteerableHandle struct {
@@ -129,29 +129,23 @@ func (e SDKExecutor) ExecuteWithSession(ctx context.Context, req ExecRequest, on
 		}
 	})
 
-	raw, capturedLines, capturedUsage, capturedSID := sink.snapshot()
+	capturedLines, capturedUsage, capturedSID := sink.snapshot()
 	procPID := sess.PID()
 	if res.SessionID != "" {
 		capturedSID = res.SessionID
 	}
 
 	if err != nil {
-		return ExecResponse{Verdict: StatusError, Summary: err.Error(), Raw: raw, SessionID: capturedSID, ProcessPID: procPID}, err
+		return ExecResponse{Verdict: StatusError, Summary: err.Error(), Text: res.Text, SessionID: capturedSID, ProcessPID: procPID}, err
 	}
 	if res.Cancelled {
-		return ExecResponse{Verdict: StatusError, Summary: "agent turn cancelled", Raw: raw, SessionID: capturedSID, ProcessPID: procPID}, fmt.Errorf("%s turn cancelled", agent)
+		return ExecResponse{Verdict: StatusError, Summary: "agent turn cancelled", Text: res.Text, SessionID: capturedSID, ProcessPID: procPID}, fmt.Errorf("%s turn cancelled", agent)
 	}
 	if res.Failure != "" {
-		return ExecResponse{Verdict: StatusError, Summary: res.Failure, Raw: raw, SessionID: capturedSID, ProcessPID: procPID}, fmt.Errorf("%s turn failed: %s", agent, res.Failure)
+		return ExecResponse{Verdict: StatusError, Summary: res.Failure, Text: res.Text, SessionID: capturedSID, ProcessPID: procPID}, fmt.Errorf("%s turn failed: %s", agent, res.Failure)
 	}
 
-	text := strings.TrimSpace(res.Text)
-	if text == "" {
-		text = extractTextFromOutput(raw)
-	}
-	resp := parseVerdict(text, req.Rule.Judgment)
-	resp.SessionID = capturedSID
-	resp.ProcessPID = procPID
+	resp := ExecResponse{Text: res.Text, SessionID: capturedSID, ProcessPID: procPID}
 	if capturedUsage.Available {
 		resp.Usage = capturedUsage
 	} else {

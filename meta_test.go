@@ -32,9 +32,9 @@ func (e *contractExecutor) Execute(_ context.Context, req ExecRequest) (ExecResp
 		if e.verdict == StatusError {
 			return ExecResponse{}, fmt.Errorf("contract unavailable")
 		}
-		return ExecResponse{Verdict: e.verdict}, nil
+		return agentWritesBoard(req, ExecResponse{Verdict: e.verdict}, nil)
 	}
-	return ExecResponse{Verdict: StatusPass}, nil
+	return agentWritesBoard(req, ExecResponse{Verdict: StatusPass}, nil)
 }
 func contractFixture(t *testing.T) (string, string, []Rule) {
 	t.Helper()

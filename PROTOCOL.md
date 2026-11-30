@@ -37,7 +37,7 @@ Unknown fields anywhere in a suite are load errors.
 
 `context` lists workspace-relative glob patterns for files the agent should
 read first. Beyond that, the agent decides what to inspect; a preflight can
-focus it through free-form stdout (see below).
+focus it by writing to the test's board (see below).
 
 Example:
 
@@ -67,7 +67,9 @@ tests:
     depends_on: []
     preflight:
       run: |
-        if [ -n "$NLTEST_DIFF_FILE" ]; then grep '^+++ b/' "$NLTEST_DIFF_FILE"; fi
+        if [ -n "$NLTEST_DIFF_FILE" ]; then
+          { echo '## 待核查'; grep '^+++ b/' "$NLTEST_DIFF_FILE" | sed 's|^+++ b/|- [ ] |'; } >> "$NLTEST_BOARD_FILE"
+        fi
       if_exit_0: continue   # continue | pass | fail | skip
       if_nonzero: fail      # continue | pass | fail | skip
     judgment:
@@ -85,40 +87,80 @@ tests:
     # spec_file: docs/architecture.md
 ```
 
+**Board**: every test has one board file,
+`.nl-test/board/<sha256-hex of the test id>.md` under the repository root,
+persisted across runs. It is the test's result, the preflight's state, and the
+channel from the preflight to the agent. It is Markdown with YAML front matter:
+
+```markdown
+---
+verdict: TODO        # nl-test sets TODO before each run; the agent sets PASS | FAIL
+summary: ""          # one line, set by the agent
+last_verdict: PASS   # the previous run's verdict, moved here by nl-test
+preflight: {}        # free map owned by the preflight
+---
+<!-- nl-test:begin (program-owned, rewritten every run) -->
+# <title>
+
+- Test: `<id>`
+- Goal chain: <Stakeholder> → <Interest> → <Expectation> → <id>
+<!-- nl-test:end -->
+```
+
+nl-test owns only `verdict`, `summary`, `last_verdict` and the delimited
+section; other front matter keys and every other byte of the body are
+preserved. Each run:
+
+1. nl-test creates the skeleton, or refreshes its section, moves `verdict` to
+   `last_verdict` (unless it is `TODO`), and sets `verdict: TODO`,
+   `summary: ""`. Writes are atomic.
+2. The preflight runs and may edit the board in place, for example a
+   `## 待核查` checklist in the body or its state under `preflight`.
+3. On `continue`, the agent gets the board's absolute path, uses it as its
+   working record (re-reading it after a context compaction), and sets
+   `verdict` and `summary` before finishing. In `worktree`/`tempdir` isolation
+   the path still points at the repository root's board.
+4. The verdict is read only from the board. A missing board, invalid front
+   matter, a `TODO` verdict, or any value other than `PASS`/`FAIL` is `ERROR`.
+   The agent's final message is never parsed.
+5. When the preflight decides the outcome, nl-test records it as
+   `verdict: PASS | FAIL | SKIP`.
+6. The board is kept on every outcome except `ERROR`, which restores the
+   pre-run board (or removes a board the run created).
+
+With `judgment.runs > 1`, each run works on its own copy of the board after the
+preflight; the first copy is persisted with the merged verdict. A board whose
+front matter is invalid before the run makes the test `ERROR` without running
+anything; fix or delete it. `.nl-test/` should be git-ignored;
+`nl-test clean` deletes it.
+
 **Preflight contract**: `run` executes via `sh -c` with the workspace as cwd
 (the repository root, or the isolated worktree/tempdir). Its exit code selects
 an action through `if_exit_0` / `if_nonzero` (defaults `continue` / `fail`):
 
 | Action | Result |
 | --- | --- |
-| `continue` | Run the agent. stdout is forwarded verbatim into the agent prompt under "Preflight Output"; any format is allowed. |
+| `continue` | Run the agent. |
 | `pass` | Test status `PASS`; no agent. |
 | `fail` | Test status `FAIL`; no agent. The last 20 lines of stdout+stderr become evidence. |
 | `skip` | Test status `SKIP`; no agent. |
 
-stderr is kept as `preflight_diagnostics` in results and never enters the prompt.
-If the preflight cannot be started, or the test's timeout or the run is
-cancelled while it runs, the test is `ERROR`.
+stdout and stderr are diagnostics only and never enter the prompt; stderr is
+kept as `preflight_diagnostics` in results. If the preflight cannot be started,
+or the test's timeout or the run is cancelled while it runs, the test is
+`ERROR`.
 
-The preflight receives three environment variables:
+The preflight receives two environment variables:
 
 | Variable | Meaning |
 | --- | --- |
 | `NLTEST_DIFF_FILE` | Path to a file holding `git diff` of the working tree (staged, unstaged, and untracked files, excluding `.nl-test/`) against the `--diff-base` revision. Empty on a full run (no `--diff-base`). The file is deleted when the run ends. |
-| `NLTEST_STATE_IN` | Path to this test's previous state, `.nl-test/state/<sha256-hex of the test id>` under the repository root. It may not exist. |
-| `NLTEST_STATE_OUT` | Path in a fresh private directory where the preflight may write new state; nl-test renames it atomically into place and never parses it. |
-
-State persistence: after the test finishes, if its status is `PASS` or `SKIP`
-and `NLTEST_STATE_OUT` exists, nl-test moves it to `NLTEST_STATE_IN`. On `FAIL`
-or `ERROR` the new state is discarded and the previous state is kept, because
-the input it describes was not verified and the next run must see it again. If
-the preflight writes no new state, the previous state is kept. `.nl-test/`
-should be git-ignored; `nl-test clean` deletes it.
+| `NLTEST_BOARD_FILE` | Absolute path to this test's board, already refreshed for this run. |
 
 `--diff-base` only supplies the diff; it never selects or skips tests. A
 preflight that wants incremental runs implements that policy itself, for
-example by recording the last verified revision in its state and choosing
-`skip` when nothing relevant changed.
+example by recording the last verified revision under `preflight` in the board
+and choosing `skip` when nothing relevant changed and `last_verdict` is `PASS`.
 
 **Pure-preflight tests**: When neither action is `continue`, `spec`/`spec_file`
 is optional, no AI agent is invoked, and results report `agent: "preflight"`.
@@ -132,7 +174,7 @@ is optional, no AI agent is invoked, and results report `agent: "preflight"`.
 - **`--context-window` (default `25000`)**: a *suggested* context length. Each
   time a session's provider-measured live context usage rises from at or below
   this value to above it, nl-test sends the session one live steer suggesting it
-  run `/compact`. It fires again only after usage has dropped back to or below
+  run `/compact` and pointing at its board, where its progress is kept. It fires again only after usage has dropped back to or below
   the value and crosses it again. nl-test never enforces it, never retires a
   session, and never checks whether the agent complied.
 
@@ -147,9 +189,9 @@ is optional, no AI agent is invoked, and results report `agent: "preflight"`.
 
 ## 5. Judgment & Evidence Contract
 
-- **`boolean` mode**: Agent must return `PASS` or `FAIL` with verifiable `evidence` (`file:line` or command output).
-- **`rubric` mode**: Agent scores each criterion (`0-100`), computes the weighted score, and passes iff `score >= min_score`.
-- When `runs > 1`, `nl-test` executes `runs` independent attempts and aggregates via `median` (rubric), `majority` (boolean), or `all`.
+- **`boolean` mode**: Agent sets the board's `verdict` to `PASS` or `FAIL`, keeping verifiable evidence (`file:line` or command output) in the board body.
+- **`rubric` mode**: Agent scores each criterion (`0-100`) in the board body, computes the weighted score, and sets `PASS` iff `score >= min_score`.
+- When `runs > 1`, `nl-test` executes `runs` independent attempts and aggregates their verdicts: `median` and `majority` take the majority verdict; `all` requires every attempt to pass.
 
 ## 6. Project NL Test Contracts
 
@@ -192,7 +234,7 @@ is `nl-tests/`.
   `--diff-base <rev>` passes the working-tree diff to preflights.
   `--only <id>` selects tests while retaining applicable meta contracts;
   `--dry-run` simulates execution without preflights or agents.
-- `nl-test clean` deletes `.nl-test/` (preflight state).
+- `nl-test clean` deletes `.nl-test/` (all boards).
 - `nl-test --help` shows the available commands and flags.
 
 Example:

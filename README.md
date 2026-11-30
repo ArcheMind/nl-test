@@ -5,7 +5,8 @@ Natural-language test & rule verifier powered by coding agents, with parallel sc
 ## Features
 
 - **Markdown + YAML frontmatter** -> **YAML**: Write high-level architectural, behavioral, or acceptance tests in plain language (`nl-tests/**/*.nltest.yaml`).
-- **Scriptable preflights**: A per-test shell preflight decides `continue | pass | fail | skip`, receives the `--diff-base` diff and its own persisted state, and can focus the agent through free-form stdout. Incremental policies live in the preflight, not in nl-test.
+- **Scriptable preflights**: A per-test shell preflight decides `continue | pass | fail | skip`, receives the `--diff-base` diff, and can focus the agent by editing the test's board. Incremental policies live in the preflight, not in nl-test.
+- **Board file per test**: `.nl-test/board/<sha256 of id>.md` holds the verdict, preflight state, and the agent's working notes; the verdict is read only from the board, so it survives context compaction.
 - **Parallel execution & worktree isolation**: One agent session per test, up to `--concurrency` at once, with optional per-test temporary `git worktree` isolation.
 - **CI integration**: Supports `text`, `json`, `junit` (JUnit XML), and `github` (`::error` annotations + `GITHUB_STEP_SUMMARY`) output formats.
 - **SessionMan (`sm`) native**: Built-in `SDKExecutor` dispatches tests through `github.com/ArcheMind/sessionman/sdk` and `sdk/session` across `pi`, `agy`, `claude`, and `codex`, with a live mid-turn steer suggesting `/compact` when a session crosses the suggested `--context-window`.
@@ -43,15 +44,14 @@ The command runs via `sh -c` in the workspace with these environment variables:
 
 - `NLTEST_DIFF_FILE`: path to the working-tree diff (including untracked files)
   against `--diff-base`; empty on a full run.
-- `NLTEST_STATE_IN`: this test's previous state, `.nl-test/state/<sha256-hex of test id>`
-  (may not exist).
-- `NLTEST_STATE_OUT`: where the preflight may write new state. nl-test moves it
-  into place only when the test ends `PASS` or `SKIP`, never parses it, and
-  keeps the previous state on `FAIL` or `ERROR`.
+- `NLTEST_BOARD_FILE`: absolute path to this test's board. The preflight may
+  edit it in place: keep its own state under the `preflight` front matter key
+  and add checklists to the Markdown body for the agent.
 
-On `continue`, stdout is forwarded verbatim into the agent prompt. stderr stays
-in `preflight_diagnostics`. See [the protocol](PROTOCOL.md#2-schema-version-1)
-for the full contract.
+The agent records its work in the board and sets `verdict: PASS | FAIL` and
+`summary` in its front matter; nl-test never parses the agent's final message.
+Preflight stdout and stderr are diagnostics only. See
+[the protocol](PROTOCOL.md#2-schema-version-1) for the board lifecycle.
 
 ## Project NL Test Contracts
 

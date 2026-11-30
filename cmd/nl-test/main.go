@@ -133,12 +133,12 @@ func cmdClean(args []string) int {
 	repo := fs.String("repo", ".", "Repository root")
 	_ = fs.Parse(args)
 
-	stateDir := filepath.Join(*repo, ".nl-test")
-	if err := os.RemoveAll(stateDir); err != nil {
+	boardDir := filepath.Join(*repo, ".nl-test")
+	if err := os.RemoveAll(boardDir); err != nil {
 		fmt.Fprintf(os.Stderr, "nl-test: %v\n", err)
 		return 1
 	}
-	fmt.Println("Cleared", stateDir)
+	fmt.Println("Cleared", boardDir)
 	return 0
 }
 

@@ -18,16 +18,39 @@ type spyExecutor struct {
 	summary string
 }
 
-func (s *spyExecutor) Execute(_ context.Context, _ ExecRequest) (ExecResponse, error) {
+func (s *spyExecutor) Execute(_ context.Context, req ExecRequest) (ExecResponse, error) {
 	s.calls.Add(1)
 	v := s.verdict
 	if v == "" {
 		v = StatusPass
 	}
-	return ExecResponse{
-		Verdict: v,
-		Summary: s.summary,
-	}, nil
+	return agentWritesBoard(req, ExecResponse{Verdict: v, Summary: s.summary}, nil)
+}
+
+// agentWritesBoard turns a mock's intended verdict into what a real agent
+// does: it writes the board and reports no verdict itself.
+func agentWritesBoard(req ExecRequest, resp ExecResponse, err error) (ExecResponse, error) {
+	if err != nil || (resp.Verdict != StatusPass && resp.Verdict != StatusFail) {
+		return resp, err
+	}
+	if fillErr := fillBoard(req.BoardPath, resp.Verdict, resp.Summary); fillErr != nil {
+		return ExecResponse{}, fillErr
+	}
+	return ExecResponse{Text: "done"}, nil
+}
+
+func fillBoard(path string, v Status, summary string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	b, err := parseBoard(data)
+	if err != nil {
+		return err
+	}
+	b.setString(boardVerdict, string(v))
+	b.setString(boardSummary, summary)
+	return writeBoard(path, b)
 }
 
 func writeSuiteFile(t *testing.T, dir, name, content string) string {
@@ -319,6 +342,7 @@ tests:
 type promptExecutor struct {
 	mu       sync.Mutex
 	prompts  map[string]string
+	boards   map[string]string // board content the agent saw
 	verdicts map[string]Status
 }
 
@@ -327,13 +351,16 @@ func (e *promptExecutor) Execute(_ context.Context, req ExecRequest) (ExecRespon
 	defer e.mu.Unlock()
 	if e.prompts == nil {
 		e.prompts = map[string]string{}
+		e.boards = map[string]string{}
 	}
 	e.prompts[req.Rule.ID] = req.Prompt
+	board, _ := os.ReadFile(req.BoardPath)
+	e.boards[req.Rule.ID] = string(board)
 	v := e.verdicts[req.Rule.ID]
 	if v == "" {
 		v = StatusPass
 	}
-	return ExecResponse{Verdict: v, Summary: "agent"}, nil
+	return agentWritesBoard(req, ExecResponse{Verdict: v, Summary: "agent"}, nil)
 }
 
 func preflightRule(id, run string, exit0, nonzero PreflightAction) Rule {
@@ -342,26 +369,19 @@ func preflightRule(id, run string, exit0, nonzero PreflightAction) Rule {
 		Preflight: &Preflight{Run: run, IfExit0: exit0, IfNonZero: nonzero}}
 }
 
-func TestPreflightEnvSkipStdoutAndState(t *testing.T) {
+func TestPreflightBoardEnvAndInPlaceEdit(t *testing.T) {
 	repo := t.TempDir()
-	stateDir := filepath.Join(repo, ".nl-test", "state")
-	if err := os.MkdirAll(stateDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	statePath := func(id string) string { return (&Runner{cfg: RunnerConfig{RepoRoot: repo}}).statePaths(id).in }
-	for id, content := range map[string]string{"fwd": "v1", "agent-fail": "old", "pre-fail": "old"} {
-		if err := os.WriteFile(statePath(id), []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	writeState := `printf '%s' "$NEW" > "$NLTEST_STATE_OUT"`
+	// The preflight edits the board in place; stdout is only a diagnostic.
+	edit := `[ -z "${NLTEST_STATE_IN+x}${NLTEST_STATE_OUT+x}" ] || exit 9; ` +
+		`echo stdout-is-not-forwarded; printf '\n## 待核查\n- [ ] diff=[%s]\n' "$NLTEST_DIFF_FILE" >> "$NLTEST_BOARD_FILE"; ` +
+		`sed -i.bak 's/^preflight: {}$/preflight: {rev: abc}/' "$NLTEST_BOARD_FILE" && rm "$NLTEST_BOARD_FILE.bak"`
 	rules := []Rule{
-		preflightRule("fwd", `printf 'diff=[%s]\nin=%s\nprev=' "$NLTEST_DIFF_FILE" "$NLTEST_STATE_IN"; cat "$NLTEST_STATE_IN"; echo; NEW=v2; `+writeState, PreflightContinue, PreflightFail),
-		preflightRule("skip", `NEW=s; `+writeState+`; echo nothing to review; exit 3`, PreflightContinue, PreflightSkip),
-		preflightRule("agent-fail", `NEW=new; `+writeState, PreflightContinue, PreflightFail),
-		preflightRule("pre-fail", `NEW=new; `+writeState+`; exit 1`, PreflightContinue, PreflightFail),
+		preflightRule("fwd", edit, PreflightContinue, PreflightFail),
+		preflightRule("skip", `echo nothing to review; exit 3`, PreflightContinue, PreflightSkip),
+		preflightRule("pre-pass", `true`, PreflightPass, PreflightFail),
+		preflightRule("pre-fail", `exit 1`, PreflightContinue, PreflightFail),
 	}
-	exec := &promptExecutor{verdicts: map[string]Status{"agent-fail": StatusFail}}
+	exec := &promptExecutor{}
 	runner, err := NewRunner(RunnerConfig{RepoRoot: repo, Executor: exec})
 	if err != nil {
 		t.Fatal(err)
@@ -374,7 +394,7 @@ func TestPreflightEnvSkipStdoutAndState(t *testing.T) {
 	for _, res := range report.Results {
 		byID[res.RuleID] = res
 	}
-	if byID["fwd"].Status != StatusPass || byID["skip"].Status != StatusSkip || byID["agent-fail"].Status != StatusFail || byID["pre-fail"].Status != StatusFail {
+	if byID["fwd"].Status != StatusPass || byID["skip"].Status != StatusSkip || byID["pre-pass"].Status != StatusPass || byID["pre-fail"].Status != StatusFail {
 		t.Fatalf("unexpected statuses: %+v", report.Results)
 	}
 	if byID["skip"].Agent != "preflight" || byID["skip"].SkipReason == "" {
@@ -384,20 +404,27 @@ func TestPreflightEnvSkipStdoutAndState(t *testing.T) {
 		t.Fatal("skip action must not invoke an agent")
 	}
 
+	path := boardPath(repo, "fwd")
 	prompt := exec.prompts["fwd"]
-	wantOut := "diff=[]\nin=" + statePath("fwd") + "\nprev=v1\n"
-	if !strings.Contains(prompt, "## Preflight Output") || !strings.Contains(prompt, wantOut) {
-		t.Fatalf("preflight stdout not forwarded verbatim; prompt:\n%s", prompt)
+	if strings.Contains(prompt, "stdout-is-not-forwarded") || strings.Contains(prompt, "Preflight Output") {
+		t.Fatalf("preflight stdout leaked into the prompt:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "Board file: "+path) {
+		t.Fatalf("prompt lacks the board path:\n%s", prompt)
+	}
+	seen := exec.boards["fwd"]
+	if !strings.Contains(seen, "## 待核查\n- [ ] diff=[]") || !strings.Contains(seen, "preflight: {rev: abc}") {
+		t.Fatalf("agent did not see the preflight's in-place edits:\n%s", seen)
 	}
 
-	for id, want := range map[string]string{"fwd": "v2", "skip": "s", "agent-fail": "old", "pre-fail": "old"} {
-		got, err := os.ReadFile(statePath(id))
-		if err != nil || string(got) != want {
-			t.Errorf("state %s = %q (err=%v), want %q", id, got, err, want)
+	for id, want := range map[string]string{"fwd": "PASS", "skip": "SKIP", "pre-pass": "PASS", "pre-fail": "FAIL"} {
+		data, err := os.ReadFile(boardPath(repo, id))
+		if err != nil {
+			t.Fatalf("board %s: %v", id, err)
 		}
-	}
-	if entries, _ := os.ReadDir(stateDir); len(entries) != 4 {
-		t.Errorf("NLTEST_STATE_OUT dirs left behind: %d entries", len(entries))
+		if !strings.Contains(string(data), "\nverdict: "+want+"\n") {
+			t.Errorf("board %s should record verdict %s:\n%s", id, want, data)
+		}
 	}
 }
 
@@ -485,12 +512,12 @@ tests:
 	}
 }
 
-func TestStatePathsAreDistinctPerID(t *testing.T) {
+func TestBoardPathsAreDistinctPerID(t *testing.T) {
 	repo := t.TempDir()
 	ids := []string{"a/b", "a-b", "foo", "foo.next", "..", "."}
 	var rules []Rule
 	for i, id := range ids {
-		rules = append(rules, preflightRule(id, fmt.Sprintf(`cat "$NLTEST_STATE_IN" 2>/dev/null; printf '%d' > "$NLTEST_STATE_OUT"`, i), PreflightPass, PreflightFail))
+		rules = append(rules, preflightRule(id, fmt.Sprintf(`printf 'mark-%d\n' >> "$NLTEST_BOARD_FILE"`, i), PreflightPass, PreflightFail))
 	}
 	runner, err := NewRunner(RunnerConfig{RepoRoot: repo, Executor: &spyExecutor{}})
 	if err != nil {
@@ -502,20 +529,21 @@ func TestStatePathsAreDistinctPerID(t *testing.T) {
 			t.Fatalf("round %d: err=%v report=%+v", round, err, report)
 		}
 	}
-	stateDir := filepath.Join(repo, ".nl-test", "state")
+	boardDir := filepath.Join(repo, ".nl-test", "board")
 	for i, id := range ids {
-		path := runner.statePaths(id).in
-		if filepath.Dir(path) != stateDir {
-			t.Fatalf("state for %q escaped the state dir: %s", id, path)
+		path := boardPath(repo, id)
+		if filepath.Dir(path) != boardDir {
+			t.Fatalf("board for %q escaped the board dir: %s", id, path)
 		}
 		got, err := os.ReadFile(path)
-		if err != nil || string(got) != fmt.Sprint(i) {
-			t.Errorf("state for %q = %q (err=%v), want %d", id, got, err, i)
+		want := fmt.Sprintf("mark-%d\nmark-%d\n", i, i)
+		if err != nil || !strings.HasSuffix(string(got), want) {
+			t.Errorf("board for %q = %q (err=%v), want body ending %q", id, got, err, want)
 		}
 	}
-	entries, _ := os.ReadDir(stateDir)
+	entries, _ := os.ReadDir(boardDir)
 	if len(entries) != len(ids) {
-		t.Fatalf("expected %d state files and no leftover out dirs, got %d", len(ids), len(entries))
+		t.Fatalf("expected %d boards and no leftover temp files, got %d", len(ids), len(entries))
 	}
 }
 
