@@ -92,7 +92,7 @@ func TestSMTurnRequestUsesIsolatedConfigDir(t *testing.T) {
 	t.Setenv("HOME", home)
 	want := filepath.Join(home, ".local", "state", "nl-test", "config")
 
-	req := ExecRequest{WorkDir: home, Model: "deepseek/deepseek-flash", Mode: "yolo", SessionID: "s1"}
+	req := ExecRequest{WorkDir: home, Model: "deepseek/deepseek-flash", Mode: "yolo"}
 	turn, err := smTurnRequest("pi", req)
 	if err != nil {
 		t.Fatalf("smTurnRequest: %v", err)
@@ -100,7 +100,7 @@ func TestSMTurnRequestUsesIsolatedConfigDir(t *testing.T) {
 	if turn.ConfigDir != want {
 		t.Fatalf("ConfigDir = %q, want %q", turn.ConfigDir, want)
 	}
-	if turn.Agent != "pi" || turn.Model != req.Model || turn.Mode != req.Mode || turn.Session != req.SessionID || turn.Cwd != req.WorkDir {
+	if turn.Agent != "pi" || turn.Model != req.Model || turn.Mode != req.Mode || turn.Cwd != req.WorkDir {
 		t.Fatalf("request fields not carried: %+v", turn)
 	}
 	entries, err := os.ReadDir(want)

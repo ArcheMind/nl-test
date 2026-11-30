@@ -24,8 +24,6 @@ func main() {
 	switch sub {
 	case "run":
 		os.Exit(cmdRun(args))
-	case "status":
-		os.Exit(cmdStatus(args))
 	case "list":
 		os.Exit(cmdList(args))
 	case "clean":
@@ -43,8 +41,7 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, `NL Test — Natural-language rule & spec verifier powered by coding agents.
 
 Usage:
-  nl-test run    [--dir nl-tests] [--repo .] [--agent pi] [--model ...] [--executor auto|sdk|sm] [--concurrency 3] [--context-window 25000] [--diff-base origin/main] [--no-cache] [--dry-run] [--format text|json|junit|github] [--only id1,id2]
-  nl-test status [--dir nl-tests] [--repo .] [--agent pi] [--diff-base origin/main] [--json]
+  nl-test run    [--dir nl-tests] [--repo .] [--agent pi] [--model ...] [--executor auto|sdk|sm] [--concurrency 3] [--context-window 25000] [--diff-base origin/main] [--dry-run] [--format text|json|junit|github] [--only id1,id2]
   nl-test list   [--dir nl-tests] [--json]
   nl-test clean  [--repo .]`)
 }
@@ -57,10 +54,9 @@ func cmdRun(args []string) int {
 	model := fs.String("model", "", "Override model")
 	mode := fs.String("mode", "", "Execution mode (normal|yolo)")
 	executorName := fs.String("executor", "auto", "Execution backend (auto|sdk|sm)")
-	concurrency := fs.Int("concurrency", nltest.DefaultConcurrency, "Global maximum active agents across all tests and file packages")
-	contextWindow := fs.Int("context-window", nltest.DefaultContextWindow, "Per-agent context window in tokens (packages <= 2/3 window; rotation above window)")
-	diffBase := fs.String("diff-base", "", "Optional git ref to skip rules with no matching changed files")
-	noCache := fs.Bool("no-cache", false, "Ignore cached PASS results")
+	concurrency := fs.Int("concurrency", nltest.DefaultConcurrency, "Maximum concurrently running agent sessions (one per test)")
+	contextWindow := fs.Int("context-window", nltest.DefaultContextWindow, "Suggested per-agent context length in tokens; crossing it steers the agent to consider /compact")
+	diffBase := fs.String("diff-base", "", "Optional git ref; the working-tree diff against it is passed to preflights as $NLTEST_DIFF_FILE")
 	dryRun := fs.Bool("dry-run", false, "Plan and simulate without invoking any agent")
 	format := fs.String("format", "text", "Output format: text, json, junit, github")
 	only := fs.String("only", "", "Comma-separated rule IDs to run")
@@ -85,7 +81,6 @@ func cmdRun(args []string) int {
 		Mode:          *mode,
 		Concurrency:   *concurrency,
 		ContextWindow: *contextWindow,
-		NoCache:       *noCache,
 		DryRun:        *dryRun,
 		DiffBase:      *diffBase,
 		Only:          parseCSV(*only),
@@ -110,48 +105,6 @@ func cmdRun(args []string) int {
 	return 0
 }
 
-func cmdStatus(args []string) int {
-	fs := flag.NewFlagSet("status", flag.ExitOnError)
-	dir := fs.String("dir", "nl-tests", "Directory containing NL Test YAML files")
-	repo := fs.String("repo", ".", "Repository root")
-	agent := fs.String("agent", "", "Agent name for fingerprint key")
-	model := fs.String("model", "", "Model name for fingerprint key")
-	diffBase := fs.String("diff-base", "", "Optional git ref to check changed files")
-	asJSON := fs.Bool("json", false, "Output JSON")
-	_ = fs.Parse(args)
-
-	rules, err := nltest.LoadRules(*dir)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "nl-test: %v\n", err)
-		return 1
-	}
-	runner, err := nltest.NewRunner(nltest.RunnerConfig{
-		RepoRoot: *repo,
-		Agent:    *agent,
-		Model:    *model,
-		DiffBase: *diffBase,
-	})
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "nl-test: %v\n", err)
-		return 1
-	}
-	plan, err := runner.Plan(rules)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "nl-test: %v\n", err)
-		return 1
-	}
-	if *asJSON {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		_ = enc.Encode(plan)
-		return 0
-	}
-	for _, item := range plan {
-		fmt.Printf("[%-4s] %-32s (%d files) — %s\n", item.Action, item.Rule.ID, item.WatchedCount, item.Reason)
-	}
-	return 0
-}
-
 func cmdList(args []string) int {
 	fs := flag.NewFlagSet("list", flag.ExitOnError)
 	dir := fs.String("dir", "nl-tests", "Directory containing NL Test YAML files")
@@ -170,7 +123,7 @@ func cmdList(args []string) int {
 		return 0
 	}
 	for _, r := range rules {
-		fmt.Printf("%-32s %s (watch: %s)\n", r.ID, r.Title, strings.Join(r.Watch, ", "))
+		fmt.Printf("%-32s %s\n", r.ID, r.Title)
 	}
 	return 0
 }
@@ -180,12 +133,12 @@ func cmdClean(args []string) int {
 	repo := fs.String("repo", ".", "Repository root")
 	_ = fs.Parse(args)
 
-	cachePath := filepath.Join(*repo, ".nl-test", "cache.json")
-	if err := os.Remove(cachePath); err != nil && !os.IsNotExist(err) {
+	stateDir := filepath.Join(*repo, ".nl-test")
+	if err := os.RemoveAll(stateDir); err != nil {
 		fmt.Fprintf(os.Stderr, "nl-test: %v\n", err)
 		return 1
 	}
-	fmt.Println("Cleared", cachePath)
+	fmt.Println("Cleared", stateDir)
 	return 0
 }
 

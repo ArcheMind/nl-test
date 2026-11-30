@@ -40,20 +40,10 @@ type SessionExecutor interface {
 }
 
 type turnSink struct {
-	mu          sync.Mutex
-	rawLines    []string
-	liveUsage   ContextUsage
-	liveSID     string
-	onLiveUsage func(ContextUsage)
-}
-
-func (s *turnSink) reset(initialSID string, onLiveUsage func(ContextUsage)) {
-	s.mu.Lock()
-	s.rawLines = nil
-	s.liveUsage = ContextUsage{}
-	s.liveSID = initialSID
-	s.onLiveUsage = onLiveUsage
-	s.mu.Unlock()
+	mu        sync.Mutex
+	rawLines  []string
+	liveUsage ContextUsage
+	liveSID   string
 }
 
 func (s *turnSink) snapshot() (raw string, lines []string, usage ContextUsage, sid string) {
@@ -64,11 +54,6 @@ func (s *turnSink) snapshot() (raw string, lines []string, usage ContextUsage, s
 
 type sdkSteerableHandle struct {
 	sess *smsession.Handle
-	sink *turnSink
-}
-
-func (h *sdkSteerableHandle) Close() error {
-	return h.sess.Close()
 }
 
 func (h *sdkSteerableHandle) Steer(ctx context.Context, message string) SteerResult {
@@ -85,9 +70,8 @@ func (h *sdkSteerableHandle) Steer(ctx context.Context, message string) SteerRes
 	}
 }
 
-// ExecuteWithSession runs a turn over a persistent sessionman/sdk/session.Handle,
-// supporting live mid-turn Steer, real-time OnUsage/OnLine tracking, and
-// same-generation session reuse.
+// ExecuteWithSession runs one turn over a sessionman/sdk/session.Handle,
+// supporting live mid-turn Steer and real-time OnUsage/OnLine tracking.
 func (e SDKExecutor) ExecuteWithSession(ctx context.Context, req ExecRequest, onStart func(SteerableSession)) (ExecResponse, error) {
 	agent := req.Agent
 	if agent == "" {
@@ -97,80 +81,67 @@ func (e SDKExecutor) ExecuteWithSession(ctx context.Context, req ExecRequest, on
 		agent = "pi"
 	}
 
-	var handle *sdkSteerableHandle
-	reused := false
-	if existing, ok := req.PersistentSession.(*sdkSteerableHandle); ok && existing != nil {
-		handle = existing
-		reused = true
-		handle.sink.reset(req.SessionID, req.OnLiveUsage)
-	} else {
-		sink := &turnSink{liveSID: req.SessionID, onLiveUsage: req.OnLiveUsage}
-		turn, err := smTurnRequest(agent, req)
-		if err != nil {
-			return ExecResponse{Verdict: StatusError, Summary: err.Error()}, err
-		}
-		turn.OnLine = func(line string) {
-			sink.mu.Lock()
-			sink.rawLines = append(sink.rawLines, line)
-			sink.mu.Unlock()
-		}
-		turn.OnSession = func(id string) {
-			if id == "" {
-				return
-			}
-			sink.mu.Lock()
-			sink.liveSID = id
-			sink.mu.Unlock()
-		}
-		turn.OnUsage = func(u json.RawMessage) {
-			if parsed, ok := parseProviderUsageJSON(agent, u, agent+".live"); ok {
-				sink.mu.Lock()
-				sink.liveUsage = parsed
-				cb := sink.onLiveUsage
-				sink.mu.Unlock()
-				if cb != nil {
-					cb(parsed)
-				}
-			}
-		}
-		sess, err := smsession.Open(turn)
-		if err != nil {
-			return ExecResponse{Verdict: StatusError, Summary: err.Error()}, err
-		}
-		if sid, err := sess.Start(ctx); err != nil {
-			_ = sess.Close()
-			return ExecResponse{Verdict: StatusError, Summary: err.Error()}, err
-		} else if sid != "" {
-			sink.mu.Lock()
-			sink.liveSID = sid
-			sink.mu.Unlock()
-		}
-		handle = &sdkSteerableHandle{sess: sess, sink: sink}
+	sink := &turnSink{}
+	turn, err := smTurnRequest(agent, req)
+	if err != nil {
+		return ExecResponse{Verdict: StatusError, Summary: err.Error()}, err
 	}
+	turn.OnLine = func(line string) {
+		sink.mu.Lock()
+		sink.rawLines = append(sink.rawLines, line)
+		sink.mu.Unlock()
+	}
+	turn.OnSession = func(id string) {
+		if id == "" {
+			return
+		}
+		sink.mu.Lock()
+		sink.liveSID = id
+		sink.mu.Unlock()
+	}
+	turn.OnUsage = func(u json.RawMessage) {
+		if parsed, ok := parseProviderUsageJSON(agent, u, agent+".live"); ok {
+			sink.mu.Lock()
+			sink.liveUsage = parsed
+			sink.mu.Unlock()
+			if req.OnLiveUsage != nil {
+				req.OnLiveUsage(parsed)
+			}
+		}
+	}
+	sess, err := smsession.Open(turn)
+	if err != nil {
+		return ExecResponse{Verdict: StatusError, Summary: err.Error()}, err
+	}
+	defer sess.Close()
+	if sid, err := sess.Start(ctx); err != nil {
+		return ExecResponse{Verdict: StatusError, Summary: err.Error()}, err
+	} else if sid != "" {
+		sink.mu.Lock()
+		sink.liveSID = sid
+		sink.mu.Unlock()
+	}
+	handle := &sdkSteerableHandle{sess: sess}
 
-	res, err := handle.sess.Turn(ctx, req.Prompt, func() {
+	res, err := sess.Turn(ctx, req.Prompt, func() {
 		if onStart != nil {
 			onStart(handle)
 		}
 	})
 
-	raw, capturedLines, capturedUsage, capturedSID := handle.sink.snapshot()
-	procPID := handle.sess.PID()
-
+	raw, capturedLines, capturedUsage, capturedSID := sink.snapshot()
+	procPID := sess.PID()
 	if res.SessionID != "" {
 		capturedSID = res.SessionID
 	}
 
 	if err != nil {
-		_ = handle.Close()
 		return ExecResponse{Verdict: StatusError, Summary: err.Error(), Raw: raw, SessionID: capturedSID, ProcessPID: procPID}, err
 	}
 	if res.Cancelled {
-		_ = handle.Close()
 		return ExecResponse{Verdict: StatusError, Summary: "agent turn cancelled", Raw: raw, SessionID: capturedSID, ProcessPID: procPID}, fmt.Errorf("%s turn cancelled", agent)
 	}
 	if res.Failure != "" {
-		_ = handle.Close()
 		return ExecResponse{Verdict: StatusError, Summary: res.Failure, Raw: raw, SessionID: capturedSID, ProcessPID: procPID}, fmt.Errorf("%s turn failed: %s", agent, res.Failure)
 	}
 
@@ -178,11 +149,9 @@ func (e SDKExecutor) ExecuteWithSession(ctx context.Context, req ExecRequest, on
 	if text == "" {
 		text = extractTextFromOutput(raw)
 	}
-	_ = reused
 	resp := parseVerdict(text, req.Rule.Judgment)
 	resp.SessionID = capturedSID
 	resp.ProcessPID = procPID
-	resp.PersistentSession = handle
 	if capturedUsage.Available {
 		resp.Usage = capturedUsage
 	} else {

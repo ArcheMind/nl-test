@@ -32,9 +32,3 @@ tests:
       “界面上的东西，可见概念不应大于需要知道的概念”
       The user can perceive and judge the concepts visible in the interface
       against what they need to know.
-  - id: nl-test-watch-scan-cost
-    title: Watch scope avoids unrelated scanning
-    spec: |
-      Each ordinary NL Test's watch scope should avoid unrelated files that
-      increase the Agent's scanning cost. Judge relevance to the test's
-      expectation; do not impose a fixed file-count, size, or token threshold.

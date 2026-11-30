@@ -34,10 +34,9 @@ Each test has an `id`, a required `box` (directly or through `defaults`), and a
 `spec` or `spec_file`, except for pure-preflight tests as described below.
 `origin` can record the requirement's date, reference, and quote.
 
-`watch`, `ignore`, and `context` are workspace-relative glob patterns.
-Omitting `watch` (without suite defaults) watches `**`. Choose a scope covering
-necessary judgment evidence without unrelated files that increase Agent scanning
-cost; the starter contract imposes no fixed file-count, size, or token threshold.
+`context` lists workspace-relative glob patterns for files the agent should
+read first. Beyond that, the agent decides what to inspect; a preflight can
+focus it through free-form stdout (see below).
 
 Example:
 
@@ -51,8 +50,6 @@ defaults:
   box: blackbox        # blackbox | whitebox (required on test or defaults)
   isolation: readonly  # readonly | worktree | tempdir
   timeout: 3m
-  watch: []
-  ignore: []
   context: []
 
 tests:
@@ -62,8 +59,6 @@ tests:
       date: "2026-11-27"
       ref: "https://github.com/ArcheMind/sessionman/issues/..."
       quote: "直接从代码库里全部删掉吧"
-    watch: ["cmd/**", "internal/**", "Makefile", "README.md", "docs/**"]
-    ignore: ["CHANGELOG.md"]
     context: []
     box: blackbox        # required (or via defaults.box): blackbox | whitebox
     isolation: readonly
@@ -71,9 +66,9 @@ tests:
     depends_on: []
     preflight:
       run: |
-        python3 -c 'import json, pathlib; print(json.dumps([str(p) for p in pathlib.Path("internal").rglob("*.go")]))'
-      if_exit_0: continue   # continue | pass | fail
-      if_nonzero: fail      # continue | pass | fail
+        if [ -n "$NLTEST_DIFF_FILE" ]; then grep '^+++ b/' "$NLTEST_DIFF_FILE"; fi
+      if_exit_0: continue   # continue | pass | fail | skip
+      if_nonzero: fail      # continue | pass | fail | skip
     judgment:
       mode: boolean         # boolean | rubric
       min_score: 80         # rubric pass threshold (0-100)
@@ -89,35 +84,59 @@ tests:
     # spec_file: docs/architecture.md
 ```
 
-**Agent handoff**: When the selected action is `continue` (for either exit code), stdout must be one JSON array of workspace-relative file paths, e.g. `["internal/example.go", "source file.go"]`. The list is complete, not a watched-file sample. Use `[]` for no files; do not print logs, diffs, or source contents to stdout. Paths cannot be empty strings, absolute paths, directories, or escape the workspace; deleted file paths are allowed for git inspection. stderr is retained separately as diagnostics and is not inserted into the agent prompt. Invalid path output is an execution error. `pass` and `fail` keep their existing exit-code behavior and accept ordinary command output.
+**Preflight contract**: `run` executes via `sh -c` with the workspace as cwd
+(the repository root, or the isolated worktree/tempdir). Its exit code selects
+an action through `if_exit_0` / `if_nonzero` (defaults `continue` / `fail`):
 
-A preflight with `if_exit_0: pass` and `if_nonzero: continue` can escalate to
-an agent only when the deterministic check fails. Any `continue` action still
-requires the source-file path-array output above, not a diff, source body, or
-path to a review-body artifact. The producer chooses the review scope; this
-contract does not implement incremental scope selection or a first-run baseline.
-The complete path list is passed without the watched-file sample's truncation.
-Tests without preflight retain the `watch`/`context` path flow.
+| Action | Result |
+| --- | --- |
+| `continue` | Run the agent. stdout is forwarded verbatim into the agent prompt under "Preflight Output"; any format is allowed. |
+| `pass` | Test status `PASS`; no agent. |
+| `fail` | Test status `FAIL`; no agent. The last 20 lines of stdout+stderr become evidence. |
+| `skip` | Test status `SKIP`; no agent. |
 
-**Pure-preflight tests**: When `preflight` resolves both exit-0 and non-zero without `continue` (for example `if_exit_0: pass` with default `if_nonzero: fail`), `spec`/`spec_file` is optional, no AI agent is invoked (results report `agent: "preflight"`), and `--agent`/`--model` overrides do not affect the cache fingerprint.
+stderr is kept as `preflight_diagnostics` in results and never enters the prompt.
+If the preflight cannot be started, or the test's timeout or the run is
+cancelled while it runs, the test is `ERROR`.
 
-## 3. Change Detection & Skipping
+The preflight receives three environment variables:
 
-Before running `preflight` or invoking an agent, `nl-test` computes a deterministic SHA-256 fingerprint for each test:
-1. Test definition (`id`, `spec` or `spec_file` content, `box`, `judgment`, `isolation`, `preflight`, plus `agent` and `model` for agent-evaluated tests).
-2. All `context` files (relative path + SHA-256 content hash).
-3. All `watch`ed files excluding `ignore` (relative path + SHA-256 content hash).
+| Variable | Meaning |
+| --- | --- |
+| `NLTEST_DIFF_FILE` | Path to a file holding `git diff` of the working tree (staged, unstaged, and untracked files, excluding `.nl-test/`) against the `--diff-base` revision. Empty on a full run (no `--diff-base`). The file is deleted when the run ends. |
+| `NLTEST_STATE_IN` | Path to this test's previous state, `.nl-test/state/<test-id>` under the repository root. It may not exist. |
+| `NLTEST_STATE_OUT` | Path where the preflight may write new state. nl-test never parses it. |
 
-If `.nl-test/cache.json` records a `PASS` for the exact same fingerprint (and `--diff-base` does not indicate otherwise), the test is **SKIPPED** with zero agent cost.
+State persistence: after the test finishes, if its status is `PASS` or `SKIP`
+and `NLTEST_STATE_OUT` exists, nl-test moves it to `NLTEST_STATE_IN`. On `FAIL`
+or `ERROR` the new state is discarded and the previous state is kept, because
+the input it describes was not verified and the next run must see it again. If
+the preflight writes no new state, the previous state is kept. `.nl-test/`
+should be git-ignored; `nl-test clean` deletes it.
 
-## 4. Parallelism, Packaging, Dependencies & Isolation
+`--diff-base` only supplies the diff; it never selects or skips tests. A
+preflight that wants incremental runs implements that policy itself, for
+example by recording the last verified revision in its state and choosing
+`skip` when nothing relevant changed.
 
-- **Global active-agent cap (`--concurrency`, default `3`)**: Limits total active agent turns across all tests and file packages.
-- **File packaging & context window (`--context-window`, default `25000`)**:
-  - Minimum schedulable unit is `test x file package`, with a conservative content-token upper bound (CJK/fullwidth character = 1 token, ASCII = `ceil(bytes/4)`, other non-ASCII = UTF-8 byte length) <= `2/3` of `--context-window` (distinct from provider-measured runtime context usage). Oversize files are split into bounded line segments, and a file is marked completed only after all its segments finish.
-  - Different tests are prioritized over extra packages of the same test; idle same-test sessions are reused when provider-measured context usage is within `--context-window`; spare slots run parallel packages of a large test.
-  - Every same-test package assignment sends an English live steer to other active workers on that test naming the newly claimed files/segments.
-  - When provider-measured context usage exceeds `--context-window` (or is unavailable), the session rotates to a fresh agent generation with an English handoff of completed/scanned files.
+**Pure-preflight tests**: When neither action is `continue`, `spec`/`spec_file`
+is optional, no AI agent is invoked, and results report `agent: "preflight"`.
+
+## 3. Scheduling
+
+- **One agent per test**: every test that reaches the agent runs in its own
+  agent session. `judgment.runs > 1` runs that many sequential sessions.
+- **`--concurrency` (default `3`)**: maximum agent sessions running at once
+  across all tests. Preflights are not counted.
+- **`--context-window` (default `25000`)**: a *suggested* context length. Each
+  time a session's provider-measured live context usage rises from at or below
+  this value to above it, nl-test sends the session one live steer suggesting it
+  run `/compact`. It fires again only after usage has dropped back to or below
+  the value and crosses it again. nl-test never enforces it, never retires a
+  session, and never checks whether the agent complied.
+
+## 4. Dependencies & Isolation
+
 - **`parallel_group`**: Tests sharing the same non-empty `parallel_group` are serialized across rules.
 - **`depends_on`**: A test waits for its dependencies; if any dependency `FAIL`s or `ERROR`s, the dependent test is skipped.
 - **Isolation**:
@@ -143,22 +162,20 @@ tests in those subtrees are subject to both ancestor and local contracts.
 Any contract failure or error blocks the selected ordinary tests and makes the
 run unsuccessful. `--only` retains contracts applying to the selected ordinary
 tests; it cannot bypass them. Contracts use the normal executor, evidence,
-reporting, and passing-result cache. `status` and `list` include contracts without
-executing them. An unchanged cached contract pass satisfies the gate.
+and reporting. `list` includes contracts without executing them.
 
-Contract review targets are automatically derived from discovered ordinary suite
-files, replacing the contract's `watch`/`ignore`; `context` remains available for
-project requirements. Definition edits, additions, deletions, and referenced
-`spec_file` changes invalidate cached contract passes. `--diff-base` cannot skip
-an uncached contract. Contracts review definitions without running the governed
+Each contract runs in one agent session. Its prompt lists the governed ordinary
+test definition paths as the review scope (other meta suites are excluded); the
+agent decides what to read. `context` remains available for project
+requirements. Contracts review definitions without running the governed
 tests' preflights or business specifications; they do not recursively invoke
 `nl-test`. Existing suite fields, including a contract's own preflight, retain
 their normal meaning. IDs remain unique across all suites.
 
 Copy `templates/meta.nltest.yaml` into a project's `nl-tests/meta.nltest.yaml`
 and edit its criteria to express the project's rules. The starter suite has
-exactly three tests: directory structure and causal chain, stakeholder subject
-check (with positive and negative examples), and watch scanning cost. It adds
+exactly two tests: directory structure and causal chain, and the stakeholder
+subject check (with positive and negative examples). It adds
 no separate origin or other generic authoring requirement beyond the protocol's
 existing field semantics. No meta suite means no contract gate. Keep meta suites
 inside the discovery directory passed by `--dir`.
@@ -168,19 +185,18 @@ inside the discovery directory passed by `--dir`.
 Run commands in the project repository root; the default discovery directory
 is `nl-tests/`.
 
-- `nl-test list` lists discovered tests.
-- `nl-test status` validates suite loading and shows `RUN` versus cached `SKIP`,
-  with matched `watch` counts. After editing, use it to check syntax and verify
-  that intended watch patterns match files.
-- `nl-test run` executes changed or uncached tests. `--concurrency 3` sets the
-  global active-agent cap and `--context-window 25000` sets the per-agent window.
+- `nl-test list` lists discovered tests and validates suite loading.
+- `nl-test run` executes the selected tests. `--concurrency 3` caps concurrent
+  agent sessions and `--context-window 25000` sets the suggested context length.
+  `--diff-base <rev>` passes the working-tree diff to preflights.
   `--only <id>` selects tests while retaining applicable meta contracts;
-  `--dry-run` simulates execution, and `--no-cache` bypasses cached passes.
+  `--dry-run` simulates execution without preflights or agents.
+- `nl-test clean` deletes `.nl-test/` (preflight state).
 - `nl-test --help` shows the available commands and flags.
 
 Example:
 
 ```sh
-nl-test status
-nl-test run --concurrency 3 --context-window 25000
+nl-test list
+nl-test run --concurrency 3 --context-window 25000 --diff-base origin/main
 ```

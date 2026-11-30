@@ -46,6 +46,7 @@ const (
 	PreflightContinue PreflightAction = "continue"
 	PreflightPass     PreflightAction = "pass"
 	PreflightFail     PreflightAction = "fail"
+	PreflightSkip     PreflightAction = "skip"
 )
 
 // Preflight configures an optional deterministic shell command before agent execution.
@@ -126,8 +127,6 @@ type Defaults struct {
 	Isolation IsolationMode `yaml:"isolation" json:"isolation,omitempty"`
 	Timeout   time.Duration `yaml:"timeout" json:"timeout,omitempty"`
 	Origin    *Origin       `yaml:"origin" json:"origin,omitempty"`
-	Watch     []string      `yaml:"watch" json:"watch,omitempty"`
-	Ignore    []string      `yaml:"ignore" json:"ignore,omitempty"`
 	Context   []string      `yaml:"context" json:"context,omitempty"`
 }
 
@@ -147,8 +146,6 @@ type Rule struct {
 	MetaFiles     []string      `yaml:"-" json:"meta_files,omitempty"`
 	GoalChain     []string      `yaml:"-" json:"goal_chain,omitempty"`
 	Origin        *Origin       `yaml:"origin" json:"origin,omitempty"`
-	Watch         []string      `yaml:"watch" json:"watch"`
-	Ignore        []string      `yaml:"ignore" json:"ignore,omitempty"`
 	Context       []string      `yaml:"context" json:"context,omitempty"`
 	Spec          string        `yaml:"spec" json:"spec,omitempty"`
 	SpecFile      string        `yaml:"spec_file" json:"spec_file,omitempty"`
@@ -163,16 +160,21 @@ type Rule struct {
 	Preflight     *Preflight    `yaml:"preflight" json:"preflight,omitempty"`
 	Judgment      Judgment      `yaml:"judgment" json:"judgment,omitempty"`
 
-	Body        string `yaml:"-" json:"-"`
-	RawChecksum string `yaml:"-" json:"-"`
+	Body string `yaml:"-" json:"-"`
 }
 
 // IsPreflightOnly reports true when preflight resolves both exit-0 and non-zero
 // outcomes without continuing to an AI agent.
 func (r Rule) IsPreflightOnly() bool {
-	return r.Preflight != nil &&
-		(r.Preflight.IfExit0 == PreflightPass || r.Preflight.IfExit0 == PreflightFail) &&
-		(r.Preflight.IfNonZero == PreflightPass || r.Preflight.IfNonZero == PreflightFail)
+	return r.Preflight != nil && r.Preflight.IfExit0 != PreflightContinue && r.Preflight.IfNonZero != PreflightContinue
+}
+
+func validPreflightAction(a PreflightAction) bool {
+	switch a {
+	case PreflightContinue, PreflightPass, PreflightFail, PreflightSkip:
+		return true
+	}
+	return false
 }
 
 // LoadRules loads all YAML test suites from dir, sorted by rule ID.
@@ -217,7 +219,6 @@ func LoadRules(dir string) ([]Rule, error) {
 			}
 			rule.Meta = entry.Name() == "meta.nltest.yaml"
 			rule.GoalChain = chain
-			rule.RawChecksum = computeRuleChecksum(rule)
 			seen[rule.ID] = path
 			rules = append(rules, rule)
 		}
@@ -231,7 +232,6 @@ func LoadRules(dir string) ([]Rule, error) {
 			continue
 		}
 		scope := filepath.Dir(rules[i].Path)
-		checksums := rules[i].RawChecksum
 		seenFiles := make(map[string]bool)
 		for _, target := range rules {
 			if target.Meta {
@@ -239,7 +239,6 @@ func LoadRules(dir string) ([]Rule, error) {
 			}
 			rel, err := filepath.Rel(scope, target.Path)
 			if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				checksums += target.RawChecksum
 				if !seenFiles[target.Path] {
 					rules[i].MetaFiles = append(rules[i].MetaFiles, target.Path)
 					seenFiles[target.Path] = true
@@ -247,7 +246,6 @@ func LoadRules(dir string) ([]Rule, error) {
 			}
 		}
 		sort.Strings(rules[i].MetaFiles)
-		rules[i].RawChecksum = sha256Hex([]byte(checksums))
 	}
 	sort.Slice(rules, func(i, j int) bool { return rules[i].ID < rules[j].ID })
 	return rules, nil
@@ -294,15 +292,8 @@ func ParseSuiteFile(path string) ([]Rule, error) {
 		if rule.Title == "" {
 			rule.Title = rule.ID
 		}
-		if len(rule.Watch) == 0 {
-			if len(suite.Defaults.Watch) > 0 {
-				rule.Watch = append([]string(nil), suite.Defaults.Watch...)
-			} else {
-				rule.Watch = []string{"**"}
-			}
-		}
-		if len(suite.Defaults.Ignore) > 0 {
-			rule.Ignore = append(append([]string(nil), suite.Defaults.Ignore...), rule.Ignore...)
+		if rule.Preflight != nil && (!validPreflightAction(rule.Preflight.IfExit0) || !validPreflightAction(rule.Preflight.IfNonZero)) {
+			return nil, fmt.Errorf("test %q in %s has invalid preflight action (want continue | pass | fail | skip)", rule.ID, path)
 		}
 		if len(suite.Defaults.Context) > 0 {
 			rule.Context = append(append([]string(nil), suite.Defaults.Context...), rule.Context...)
@@ -384,37 +375,7 @@ func ParseSuiteFile(path string) ([]Rule, error) {
 
 		rule.Path = filepath.ToSlash(path)
 		rule.Body = body
-		rule.RawChecksum = computeRuleChecksum(rule)
 		out = append(out, rule)
 	}
 	return out, nil
-}
-
-func computeRuleChecksum(rule Rule) string {
-	canon, _ := yaml.Marshal(struct {
-		ID        string        `yaml:"id"`
-		GoalChain []string      `yaml:"goal_chain"`
-		Origin    *Origin       `yaml:"origin"`
-		Watch     []string      `yaml:"watch"`
-		Ignore    []string      `yaml:"ignore"`
-		Context   []string      `yaml:"context"`
-		Box       BoxMode       `yaml:"box"`
-		Isolation IsolationMode `yaml:"isolation"`
-		Preflight *Preflight    `yaml:"preflight"`
-		Judgment  Judgment      `yaml:"judgment"`
-		Body      string        `yaml:"body"`
-	}{
-		ID:        rule.ID,
-		GoalChain: rule.GoalChain,
-		Origin:    rule.Origin,
-		Watch:     rule.Watch,
-		Ignore:    rule.Ignore,
-		Context:   rule.Context,
-		Box:       rule.Box,
-		Isolation: rule.Isolation,
-		Preflight: rule.Preflight,
-		Judgment:  rule.Judgment,
-		Body:      rule.Body,
-	})
-	return sha256Hex(canon)
 }

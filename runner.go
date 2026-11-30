@@ -3,7 +3,6 @@ package nltest
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -36,22 +35,9 @@ type Result struct {
 	Summary              string           `json:"summary,omitempty"`
 	Evidence             []string         `json:"evidence,omitempty"`
 	SkipReason           string           `json:"skip_reason,omitempty"`
-	Fingerprint          string           `json:"fingerprint"`
-	WatchedCount         int              `json:"watched_count"`
 	Agent                string           `json:"agent,omitempty"`
 	Duration             time.Duration    `json:"duration_ns"`
 	DurationMS           int64            `json:"duration_ms"`
-}
-
-// PlanItem describes whether a test would run or be skipped.
-type PlanItem struct {
-	Rule         Rule     `json:"rule"`
-	Action       string   `json:"action"` // "RUN" or "SKIP"
-	Reason       string   `json:"reason"`
-	Fingerprint  string   `json:"fingerprint"`
-	WatchedCount int      `json:"watched_count"`
-	WatchedFiles []string `json:"-"`
-	ContextFiles []string `json:"-"`
 }
 
 // Report aggregates results across all tests in a run.
@@ -71,30 +57,29 @@ func (r Report) Success() bool {
 	return r.Failed == 0 && r.Errors == 0
 }
 
-// RunnerConfig configures test planning and parallel execution.
+// RunnerConfig configures test execution.
 type RunnerConfig struct {
 	RepoRoot      string
-	CachePath     string
 	Executor      Executor
 	Agent         string
 	Model         string
 	Mode          string
 	Concurrency   int
 	ContextWindow int
-	NoCache       bool
 	DryRun        bool
 	DiffBase      string
 	Only          map[string]bool
 	Timeout       time.Duration
 }
 
-// Runner orchestrates change detection, caching, dependency DAG, and parallel execution.
+// Runner runs one agent session per test, in parallel up to Concurrency.
 type Runner struct {
-	cfg   RunnerConfig
-	cache *Cache
+	cfg      RunnerConfig
+	slots    chan struct{}
+	diffFile string
 }
 
-// NewRunner creates a Runner and loads its cache if enabled.
+// NewRunner creates a Runner.
 func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	if cfg.RepoRoot == "" {
 		cfg.RepoRoot = "."
@@ -104,9 +89,6 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 		return nil, err
 	}
 	cfg.RepoRoot = absRoot
-	if cfg.CachePath == "" {
-		cfg.CachePath = filepath.Join(absRoot, ".nl-test", "cache.json")
-	}
 	if cfg.Concurrency <= 0 {
 		cfg.Concurrency = DefaultConcurrency
 	}
@@ -121,121 +103,35 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	} else if cfg.Executor == nil {
 		cfg.Executor = SDKExecutor{DefaultAgent: cfg.Agent}
 	}
-
-	var cache *Cache
-	if !cfg.NoCache {
-		cache, err = LoadCache(cfg.CachePath)
-		if err != nil {
-			return nil, fmt.Errorf("load cache: %w", err)
-		}
-	}
-	return &Runner{cfg: cfg, cache: cache}, nil
+	return &Runner{cfg: cfg, slots: make(chan struct{}, cfg.Concurrency)}, nil
 }
 
-// Plan computes which tests would run vs skip without invoking any Executor.
-func (r *Runner) Plan(rules []Rule) ([]PlanItem, error) {
-	var changed []string
-	if r.cfg.DiffBase != "" {
-		var err error
-		changed, err = gitChangedFiles(r.cfg.RepoRoot, r.cfg.DiffBase)
+// Run executes the selected tests respecting depends_on and parallel_group.
+// Project contracts run first and gate ordinary tests.
+func (r *Runner) Run(ctx context.Context, rules []Rule) (Report, error) {
+	start := time.Now()
+	r.diffFile = ""
+	if r.cfg.DiffBase != "" && !r.cfg.DryRun {
+		path, err := writeDiffFile(r.cfg.RepoRoot, r.cfg.DiffBase)
 		if err != nil {
-			return nil, err
+			return Report{}, err
 		}
+		defer os.Remove(path)
+		r.diffFile = path
 	}
 
-	items := make([]PlanItem, 0, len(rules))
+	var contracts, ordinary []Rule
 	for _, rule := range rules {
 		if !r.selected(rule, rules) {
 			continue
 		}
-		var fpOpts FingerprintOptions
-		if !rule.IsPreflightOnly() {
-			fpOpts = FingerprintOptions{
-				Agent: r.effectiveAgent(rule),
-				Model: r.effectiveModel(rule),
-			}
-		}
-		fingerprintRule := rule
 		if rule.Meta {
-			fingerprintRule.Watch = nil
-			fingerprintRule.Ignore = nil
-			abs, err := filepath.Abs(rule.Path)
-			if err != nil {
-				return nil, err
-			}
-			rel, err := filepath.Rel(r.cfg.RepoRoot, abs)
-			if err != nil {
-				return nil, err
-			}
-			fingerprintRule.Context = append(append([]string(nil), rule.Context...), filepath.ToSlash(rel))
-			for _, path := range rule.MetaFiles {
-				abs, err := filepath.Abs(path)
-				if err != nil {
-					return nil, err
-				}
-				rel, err := filepath.Rel(r.cfg.RepoRoot, abs)
-				if err != nil {
-					return nil, err
-				}
-				fingerprintRule.Watch = append(fingerprintRule.Watch, filepath.ToSlash(rel))
-			}
-		}
-		fp, err := Fingerprint(r.cfg.RepoRoot, fingerprintRule, fpOpts)
-		if err != nil {
-			return nil, fmt.Errorf("fingerprint %s: %w", rule.ID, err)
-		}
-
-		item := PlanItem{
-			Rule:         rule,
-			Action:       "RUN",
-			Reason:       "changed or uncached",
-			Fingerprint:  fp.Hash,
-			WatchedCount: len(fp.WatchedFiles),
-			WatchedFiles: fp.WatchedFiles,
-			ContextFiles: fp.ContextFiles,
-		}
-		if r.cache != nil {
-			if entry, ok := r.cache.Hit(rule.ID, fp.Hash); ok {
-				item.Action = "SKIP"
-				if entry.DurationMS > 0 {
-					item.Reason = fmt.Sprintf("unchanged (cache hit, last %dms)", entry.DurationMS)
-				} else {
-					item.Reason = "unchanged (cache hit)"
-				}
-				items = append(items, item)
-				continue
-			}
-		}
-		if !rule.Meta && r.cfg.DiffBase != "" && !diffTouchesRule(rule, changed) {
-			item.Action = "SKIP"
-			item.Reason = fmt.Sprintf("no watched files changed vs %s", r.cfg.DiffBase)
-		}
-		items = append(items, item)
-	}
-	return items, nil
-}
-
-// Run executes all non-skipped tests respecting depends_on and parallel_group,
-// and updates the cache for passing tests.
-func (r *Runner) Run(ctx context.Context, rules []Rule) (Report, error) {
-	start := time.Now()
-	plan, err := r.Plan(rules)
-	if err != nil {
-		return Report{}, err
-	}
-
-	var contracts, ordinary []PlanItem
-	for _, item := range plan {
-		if item.Rule.Meta {
-			contracts = append(contracts, item)
+			contracts = append(contracts, rule)
 		} else {
-			ordinary = append(ordinary, item)
+			ordinary = append(ordinary, rule)
 		}
 	}
-	metaReport, err := r.runPlan(ctx, contracts)
-	if err != nil {
-		return metaReport, err
-	}
+	metaReport := r.runRules(ctx, contracts, "")
 	if ctx.Err() != nil && metaReport.Success() && len(metaReport.Results) > 0 {
 		result := &metaReport.Results[0]
 		if result.Status == StatusSkip {
@@ -248,13 +144,11 @@ func (r *Runner) Run(ctx context.Context, rules []Rule) (Report, error) {
 		result.SkipReason = ""
 		metaReport.Errors++
 	}
+	skipReason := ""
 	if !metaReport.Success() {
-		for i := range ordinary {
-			ordinary[i].Action = "SKIP"
-			ordinary[i].Reason = "project NL Test contract failed"
-		}
+		skipReason = "project NL Test contract failed"
 	}
-	report, err := r.runPlan(ctx, ordinary)
+	report := r.runRules(ctx, ordinary, skipReason)
 	report.Results = append(metaReport.Results, report.Results...)
 	report.Total += metaReport.Total
 	report.Passed += metaReport.Passed
@@ -263,7 +157,7 @@ func (r *Runner) Run(ctx context.Context, rules []Rule) (Report, error) {
 	report.Errors += metaReport.Errors
 	report.DurationMS = time.Since(start).Milliseconds()
 	sort.Slice(report.Results, func(i, j int) bool { return report.Results[i].RuleID < report.Results[j].RuleID })
-	return report, err
+	return report, nil
 }
 
 func (r *Runner) selected(rule Rule, rules []Rule) bool {
@@ -285,66 +179,52 @@ func (r *Runner) selected(rule Rule, rules []Rule) bool {
 	return false
 }
 
-func (r *Runner) runPlan(ctx context.Context, plan []PlanItem) (Report, error) {
+// runRules skips every rule with skipReason when it is non-empty.
+func (r *Runner) runRules(ctx context.Context, rules []Rule, skipReason string) Report {
 	start := time.Now()
-	byID := make(map[string]int, len(plan))
-	for i, item := range plan {
-		byID[item.Rule.ID] = i
+	byID := make(map[string]int, len(rules))
+	for i, rule := range rules {
+		byID[rule.ID] = i
 	}
 
-	results := make([]Result, len(plan))
-	done := make([]chan struct{}, len(plan))
-	for i := range plan {
+	results := make([]Result, len(rules))
+	done := make([]chan struct{}, len(rules))
+	for i := range rules {
 		done[i] = make(chan struct{})
 	}
 
 	groupLocks := make(map[string]*sync.Mutex)
-	for _, item := range plan {
-		if item.Rule.ParallelGroup != "" {
-			if _, ok := groupLocks[item.Rule.ParallelGroup]; !ok {
-				groupLocks[item.Rule.ParallelGroup] = &sync.Mutex{}
-			}
+	for _, rule := range rules {
+		if rule.ParallelGroup != "" && groupLocks[rule.ParallelGroup] == nil {
+			groupLocks[rule.ParallelGroup] = &sync.Mutex{}
 		}
 	}
 
-	initialReady := 0
-	for _, item := range plan {
-		if item.Action != "SKIP" && len(item.Rule.DependsOn) == 0 {
-			initialReady++
+	skipped := func(rule Rule, reason string) Result {
+		return Result{
+			RuleID:     rule.ID,
+			Title:      rule.Title,
+			RulePath:   rule.Path,
+			Status:     StatusSkip,
+			SkipReason: reason,
+			Agent:      r.effectiveAgent(rule),
 		}
 	}
-	sched := newScheduler(r, initialReady)
-	schedDone := make(chan struct{})
-	go func() {
-		sched.runLoop(ctx)
-		close(schedDone)
-	}()
 
 	var wg sync.WaitGroup
-
-	for i, item := range plan {
-		if item.Action == "SKIP" {
-			results[i] = Result{
-				RuleID:       item.Rule.ID,
-				Title:        item.Rule.Title,
-				RulePath:     item.Rule.Path,
-				Status:       StatusSkip,
-				SkipReason:   item.Reason,
-				Fingerprint:  item.Fingerprint,
-				WatchedCount: item.WatchedCount,
-				Agent:        r.effectiveAgent(item.Rule),
-			}
+	for i, rule := range rules {
+		if skipReason != "" {
+			results[i] = skipped(rule, skipReason)
 			close(done[i])
 			continue
 		}
 
 		wg.Add(1)
-		go func(idx int, it PlanItem) {
+		go func(idx int, rule Rule) {
 			defer wg.Done()
 			defer close(done[idx])
 
-			// Wait for dependencies if present in this plan.
-			for _, depID := range it.Rule.DependsOn {
+			for _, depID := range rule.DependsOn {
 				depIdx, ok := byID[depID]
 				if !ok {
 					continue
@@ -353,41 +233,24 @@ func (r *Runner) runPlan(ctx context.Context, plan []PlanItem) (Report, error) {
 				case <-done[depIdx]:
 				case <-ctx.Done():
 					results[idx] = Result{
-						RuleID:      it.Rule.ID,
-						Title:       it.Rule.Title,
-						RulePath:    it.Rule.Path,
-						Status:      StatusError,
-						Summary:     ctx.Err().Error(),
-						Fingerprint: it.Fingerprint,
+						RuleID:   rule.ID,
+						Title:    rule.Title,
+						RulePath: rule.Path,
+						Status:   StatusError,
+						Summary:  ctx.Err().Error(),
 					}
 					return
 				}
 				depStatus := results[depIdx].Status
 				if depStatus == StatusFail || depStatus == StatusError {
-					results[idx] = Result{
-						RuleID:       it.Rule.ID,
-						Title:        it.Rule.Title,
-						RulePath:     it.Rule.Path,
-						Status:       StatusSkip,
-						SkipReason:   fmt.Sprintf("dependency %q %s", depID, depStatus),
-						Fingerprint:  it.Fingerprint,
-						WatchedCount: it.WatchedCount,
-						Agent:        r.effectiveAgent(it.Rule),
-					}
+					results[idx] = skipped(rule, fmt.Sprintf("dependency %q %s", depID, depStatus))
 					return
 				}
 			}
-
-			var groupMu *sync.Mutex
-			if it.Rule.ParallelGroup != "" {
-				groupMu = groupLocks[it.Rule.ParallelGroup]
-			}
-			results[idx] = r.executeOne(ctx, it, sched, groupMu)
-		}(i, item)
+			results[idx] = r.executeOne(ctx, rule, groupLocks[rule.ParallelGroup])
+		}(i, rule)
 	}
 	wg.Wait()
-	sched.stop()
-	<-schedDone
 
 	report := Report{
 		RepoRoot:   r.cfg.RepoRoot,
@@ -399,15 +262,6 @@ func (r *Runner) runPlan(ctx context.Context, plan []PlanItem) (Report, error) {
 		switch res.Status {
 		case StatusPass:
 			report.Passed++
-			if r.cache != nil && !r.cfg.DryRun {
-				r.cache.Record(res.RuleID, CacheEntry{
-					Fingerprint: res.Fingerprint,
-					Status:      StatusPass,
-					Summary:     res.Summary,
-					DurationMS:  res.DurationMS,
-					PassedAt:    time.Now().UTC(),
-				})
-			}
 		case StatusFail:
 			report.Failed++
 		case StatusSkip:
@@ -419,17 +273,10 @@ func (r *Runner) runPlan(ctx context.Context, plan []PlanItem) (Report, error) {
 	sort.Slice(report.Results, func(i, j int) bool {
 		return report.Results[i].RuleID < report.Results[j].RuleID
 	})
-
-	if r.cache != nil && !r.cfg.DryRun {
-		if err := r.cache.Save(); err != nil {
-			return report, fmt.Errorf("save cache: %w", err)
-		}
-	}
-	return report, nil
+	return report
 }
 
-func (r *Runner) executeOne(ctx context.Context, item PlanItem, sched *scheduler, groupMu *sync.Mutex) Result {
-	rule := item.Rule
+func (r *Runner) executeOne(ctx context.Context, rule Rule, groupMu *sync.Mutex) Result {
 	agent := r.effectiveAgent(rule)
 	model := r.effectiveModel(rule)
 	mode := r.cfg.Mode
@@ -441,39 +288,25 @@ func (r *Runner) executeOne(ctx context.Context, item PlanItem, sched *scheduler
 		timeout = rule.Timeout
 	}
 
+	// The parallel_group lock is taken before the concurrency slot; slot holders
+	// never wait on group locks, so this ordering cannot deadlock.
+	if groupMu != nil {
+		groupMu.Lock()
+		defer groupMu.Unlock()
+	}
+
 	ruleCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	start := time.Now()
 	resultAgent := agent
-	var resp ExecResponse
-	var err error
 	var preflightDiagnostics string
-
-	hadNoDeps := len(rule.DependsOn) == 0
-	resolvedReady := false
-	resolveReadyOnce := func() {
-		if hadNoDeps && !resolvedReady {
-			resolvedReady = true
-			sched.markReadyResolved()
-		}
-	}
-	defer resolveReadyOnce()
-
-	// Resolve readiness BEFORE acquiring parallel_group lock so two initial rules
-	// in the same group never block the scheduler's ready-roster barrier, while
-	// still serializing whole-rule prep, preflight, and execution.
-	if groupMu != nil {
-		resolveReadyOnce()
-		groupMu.Lock()
-		defer groupMu.Unlock()
-	}
+	state := r.statePaths(rule.ID)
 
 	executeIn := func(workDir string) (ExecResponse, error) {
-		var preflightFiles []string
+		var preflightStdout string
 		if rule.Preflight != nil && !r.cfg.DryRun {
-			action, out, preErr := runPreflight(ruleCtx, workDir, *rule.Preflight)
-			preflightFiles = out.Files
+			action, out, preErr := r.runPreflight(ruleCtx, workDir, rule, state)
 			preflightDiagnostics = out.Stderr
 			if preErr != nil {
 				resultAgent = "preflight"
@@ -482,10 +315,7 @@ func (r *Runner) executeOne(ctx context.Context, item PlanItem, sched *scheduler
 			switch action {
 			case PreflightPass:
 				resultAgent = "preflight"
-				return ExecResponse{
-					Verdict: StatusPass,
-					Summary: "preflight passed",
-				}, nil
+				return ExecResponse{Verdict: StatusPass, Summary: "preflight passed"}, nil
 			case PreflightFail:
 				resultAgent = "preflight"
 				return ExecResponse{
@@ -493,90 +323,76 @@ func (r *Runner) executeOne(ctx context.Context, item PlanItem, sched *scheduler
 					Summary:  "preflight failed",
 					Evidence: tailLines(strings.TrimSpace(out.Stdout+"\n"+out.Stderr), 20),
 				}, nil
+			case PreflightSkip:
+				resultAgent = "preflight"
+				return ExecResponse{Verdict: StatusSkip, Summary: "preflight skipped"}, nil
+			}
+			preflightStdout = out.Stdout
+		}
+
+		contextFiles, err := resolveContextFiles(r.cfg.RepoRoot, rule.Context)
+		if err != nil {
+			return ExecResponse{Verdict: StatusError, Summary: err.Error()}, err
+		}
+		var reviewScope []string
+		if rule.Meta {
+			reviewScope, err = r.repoRelative(rule.MetaFiles)
+			if err != nil {
+				return ExecResponse{Verdict: StatusError, Summary: err.Error()}, err
 			}
 		}
-
-		var filesToPackage []string
-		if preflightFiles != nil {
-			filesToPackage = preflightFiles
-		} else if (rule.Meta || rule.Box != BoxBlack) && len(item.WatchedFiles) > 0 {
-			filesToPackage = item.WatchedFiles
-		}
-
-		packages, pkgErr := BuildFilePackages(workDir, filesToPackage, r.cfg.ContextWindow)
-		if pkgErr != nil {
-			return ExecResponse{Verdict: StatusError, Summary: pkgErr.Error()}, pkgErr
+		req := ExecRequest{
+			Rule:            rule,
+			RepoRoot:        r.cfg.RepoRoot,
+			WorkDir:         workDir,
+			ContextFiles:    contextFiles,
+			ReviewScope:     reviewScope,
+			PreflightOutput: preflightStdout,
+			Agent:           agent,
+			Model:           model,
+			Mode:            mode,
 		}
 
 		runs := rule.Judgment.Runs
-		if runs <= 1 || r.cfg.DryRun {
-			if r.cfg.DryRun {
-				resolveReadyOnce()
-				prompt := BuildPrompt(rule, workDir, item.WatchedFiles, item.ContextFiles, preflightFiles)
-				return r.cfg.Executor.Execute(ruleCtx, ExecRequest{
-					Rule:           rule,
-					RepoRoot:       r.cfg.RepoRoot,
-					WorkDir:        workDir,
-					WatchedFiles:   item.WatchedFiles,
-					ContextFiles:   item.ContextFiles,
-					PreflightFiles: preflightFiles,
-					Agent:          agent,
-					Model:          model,
-					Mode:           mode,
-					Prompt:         prompt,
-				})
-			}
-			sr := newSchedRule(ruleCtx, rule, workDir, item.WatchedFiles, item.ContextFiles, preflightFiles, agent, model, mode, packages)
-			resolvedReady = true
-			resps, errs := sched.submitRule(ruleCtx, sr, hadNoDeps)
-			agg := aggregatePackageResponses(resps, errs, rule.Judgment)
-			if agg.Verdict == StatusError {
-				return agg, fmt.Errorf("%s", agg.Summary)
-			}
-			return agg, nil
+		if runs < 1 || r.cfg.DryRun {
+			runs = 1
 		}
-
 		attempts := make([]ExecResponse, 0, runs)
 		for k := 0; k < runs; k++ {
-			sr := newSchedRule(ruleCtx, rule, workDir, item.WatchedFiles, item.ContextFiles, preflightFiles, agent, model, mode, packages)
-			useNoDeps := hadNoDeps && !resolvedReady
-			resolvedReady = true
-			resps, errs := sched.submitRule(ruleCtx, sr, useNoDeps)
-			agg := aggregatePackageResponses(resps, errs, rule.Judgment)
-			if agg.Verdict == StatusError {
-				return agg, fmt.Errorf("%s", agg.Summary)
+			resp, err := r.runAgent(ruleCtx, req)
+			if err != nil || resp.Verdict == StatusError {
+				if err == nil {
+					err = fmt.Errorf("%s", resp.Summary)
+				}
+				return resp, err
 			}
-			attempts = append(attempts, agg)
+			attempts = append(attempts, resp)
+		}
+		if len(attempts) == 1 {
+			return attempts[0], nil
 		}
 		return aggregateResponses(attempts, rule.Judgment), nil
 	}
 
-	switch rule.Isolation {
-	case IsolationWorktree:
-		if r.cfg.DryRun {
-			resp, err = executeIn(r.cfg.RepoRoot)
-		} else {
-			err = withWorktree(r.cfg.RepoRoot, rule.ID, func(workDir string) error {
-				var execErr error
-				resp, execErr = executeIn(workDir)
-				return execErr
-			})
-		}
-	case IsolationTempDir:
-		if r.cfg.DryRun {
-			resp, err = executeIn(r.cfg.RepoRoot)
-		} else {
-			err = withTempDir(func(workDir string) error {
-				var execErr error
-				resp, execErr = executeIn(workDir)
-				return execErr
-			})
-		}
+	var resp ExecResponse
+	var err error
+	switch {
+	case rule.Isolation == IsolationWorktree && !r.cfg.DryRun:
+		err = withWorktree(r.cfg.RepoRoot, rule.ID, func(workDir string) error {
+			var execErr error
+			resp, execErr = executeIn(workDir)
+			return execErr
+		})
+	case rule.Isolation == IsolationTempDir && !r.cfg.DryRun:
+		err = withTempDir(func(workDir string) error {
+			var execErr error
+			resp, execErr = executeIn(workDir)
+			return execErr
+		})
 	default:
 		resp, err = executeIn(r.cfg.RepoRoot)
 	}
 
-	elapsed := time.Since(start)
 	status := resp.Verdict
 	summary := resp.Summary
 	if err != nil {
@@ -585,7 +401,14 @@ func (r *Runner) executeOne(ctx context.Context, item PlanItem, sched *scheduler
 			summary = err.Error()
 		}
 	}
-	return Result{
+	if rule.Preflight != nil && !r.cfg.DryRun {
+		if stateErr := state.settle(status); stateErr != nil {
+			status = StatusError
+			summary = stateErr.Error()
+		}
+	}
+	elapsed := time.Since(start)
+	result := Result{
 		PreflightDiagnostics: preflightDiagnostics,
 		RuleID:               rule.ID,
 		Title:                rule.Title,
@@ -595,70 +418,104 @@ func (r *Runner) executeOne(ctx context.Context, item PlanItem, sched *scheduler
 		Dimensions:           resp.Dimensions,
 		Summary:              summary,
 		Evidence:             resp.Evidence,
-		Fingerprint:          item.Fingerprint,
-		WatchedCount:         item.WatchedCount,
 		Agent:                resultAgent,
 		Duration:             elapsed,
 		DurationMS:           elapsed.Milliseconds(),
 	}
+	if status == StatusSkip {
+		result.SkipReason = summary
+	}
+	return result
+}
+
+func (r *Runner) repoRelative(paths []string) ([]string, error) {
+	out := make([]string, 0, len(paths))
+	for _, path := range paths {
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return nil, err
+		}
+		rel, err := filepath.Rel(r.cfg.RepoRoot, abs)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, filepath.ToSlash(rel))
+	}
+	return out, nil
+}
+
+// Preflight environment contract; see PROTOCOL.md.
+const (
+	EnvDiffFile = "NLTEST_DIFF_FILE"
+	EnvStateIn  = "NLTEST_STATE_IN"
+	EnvStateOut = "NLTEST_STATE_OUT"
+)
+
+type statePaths struct {
+	in  string
+	out string
+}
+
+func (r *Runner) statePaths(ruleID string) statePaths {
+	safeID := strings.NewReplacer("/", "-", "\\", "-", " ", "-").Replace(ruleID)
+	dir := filepath.Join(r.cfg.RepoRoot, ".nl-test", "state")
+	return statePaths{in: filepath.Join(dir, safeID), out: filepath.Join(dir, safeID+".next")}
+}
+
+// settle persists the preflight's new state only for PASS and SKIP: a FAIL or
+// ERROR means the input was not verified, so the next run must see it again.
+func (s statePaths) settle(status Status) error {
+	if status != StatusPass && status != StatusSkip {
+		if err := os.Remove(s.out); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("discard preflight state: %w", err)
+		}
+		return nil
+	}
+	if _, err := os.Stat(s.out); os.IsNotExist(err) {
+		return nil
+	}
+	if err := os.Rename(s.out, s.in); err != nil {
+		return fmt.Errorf("persist preflight state: %w", err)
+	}
+	return nil
 }
 
 type preflightOutput struct {
-	Files  []string
 	Stdout string
 	Stderr string
 }
 
-func runPreflight(ctx context.Context, workDir string, p Preflight) (PreflightAction, preflightOutput, error) {
+func (r *Runner) runPreflight(ctx context.Context, workDir string, rule Rule, state statePaths) (PreflightAction, preflightOutput, error) {
+	p := *rule.Preflight
+	if err := os.MkdirAll(filepath.Dir(state.out), 0o755); err != nil {
+		return PreflightFail, preflightOutput{}, err
+	}
+	if err := os.Remove(state.out); err != nil && !os.IsNotExist(err) {
+		return PreflightFail, preflightOutput{}, err
+	}
+	env := []string{
+		EnvDiffFile + "=" + r.diffFile,
+		EnvStateIn + "=" + state.in,
+		EnvStateOut + "=" + state.out,
+	}
 	cmd := exec.CommandContext(ctx, "sh", "-c", p.Run)
 	cmd.Dir = workDir
+	cmd.Env = append(os.Environ(), env...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
 	out := preflightOutput{Stdout: stdout.String(), Stderr: stderr.String()}
+	logf("preflight rule=%s dir=%q run=%q env=%q stdout=%q stderr=%q err=%v", rule.ID, workDir, p.Run, env, out.Stdout, out.Stderr, err)
+	if ctx.Err() != nil {
+		return PreflightFail, out, ctx.Err()
+	}
 	action := p.IfExit0
 	if err != nil {
 		if _, ok := err.(*exec.ExitError); !ok {
 			return PreflightFail, out, err
 		}
 		action = p.IfNonZero
-	}
-	if action == PreflightContinue {
-		if err := json.Unmarshal(stdout.Bytes(), &out.Files); err != nil || out.Files == nil {
-			return action, out, fmt.Errorf("preflight continue stdout must be a JSON array of workspace-relative file paths; stdout=%q; stderr=%q", out.Stdout, out.Stderr)
-		}
-		workspace, resolveErr := filepath.EvalSymlinks(workDir)
-		if resolveErr != nil {
-			return action, out, resolveErr
-		}
-		for _, path := range out.Files {
-			clean := filepath.Clean(path)
-			if strings.ContainsRune(path, 0) || strings.Contains("/"+filepath.ToSlash(path)+"/", "/../") || path == "" || clean == "." || filepath.IsAbs(path) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
-				return action, out, fmt.Errorf("preflight path must stay within workspace: %q", path)
-			}
-			full := filepath.Join(workDir, path)
-			if info, statErr := os.Stat(full); statErr == nil && info.IsDir() {
-				return action, out, fmt.Errorf("preflight path is a directory: %q", path)
-			}
-			// Deleted paths still need their nearest existing parent checked.
-			for candidate := full; ; candidate = filepath.Dir(candidate) {
-				resolved, resolveErr := filepath.EvalSymlinks(candidate)
-				if resolveErr == nil {
-					rel, relErr := filepath.Rel(workspace, resolved)
-					if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-						return action, out, fmt.Errorf("preflight path resolves outside workspace: %q", path)
-					}
-					break
-				}
-				if info, statErr := os.Lstat(candidate); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
-					return action, out, fmt.Errorf("preflight path contains an unresolved symlink: %q: %w", path, resolveErr)
-				}
-				if !os.IsNotExist(resolveErr) || candidate == filepath.Dir(candidate) {
-					return action, out, fmt.Errorf("preflight path cannot be resolved: %q: %w", path, resolveErr)
-				}
-			}
-		}
 	}
 	return action, out, nil
 }
@@ -755,23 +612,4 @@ func (r *Runner) effectiveModel(rule Rule) string {
 		return r.cfg.Model
 	}
 	return rule.Model
-}
-
-func diffTouchesRule(rule Rule, changed []string) bool {
-	ruleRel := filepath.ToSlash(rule.Path)
-	for _, f := range changed {
-		if f == ruleRel || (filepath.Base(f) == filepath.Base(ruleRel) && matchAnyGlob(rule.Watch, f)) {
-			return true
-		}
-		if matchAnyGlob(rule.Context, f) {
-			return true
-		}
-		if matchAnyGlob(rule.Ignore, f) {
-			continue
-		}
-		if matchAnyGlob(rule.Watch, f) {
-			return true
-		}
-	}
-	return false
 }

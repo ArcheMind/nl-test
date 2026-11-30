@@ -1,9 +1,20 @@
 package nltest
 
 import (
+	"io/fs"
 	"path"
+	"path/filepath"
+	"sort"
 	"strings"
 )
+
+var defaultIgnoredDirs = map[string]bool{
+	".git":         true,
+	".nl-test":     true,
+	".worktrees":   true,
+	"node_modules": true,
+	"bin":          true,
+}
 
 // matchGlob reports whether slash-separated relPath matches pattern.
 // Supports '*', '?', and '**' path segments.
@@ -52,11 +63,41 @@ func matchSegments(pSegs, rSegs []string) bool {
 	return len(rSegs) == 0
 }
 
-func matchAnyGlob(patterns []string, relPath string) bool {
-	for _, p := range patterns {
-		if matchGlob(p, relPath) {
-			return true
-		}
+// resolveContextFiles lists repo-relative regular files matching any pattern.
+func resolveContextFiles(repoRoot string, patterns []string) ([]string, error) {
+	if len(patterns) == 0 {
+		return nil, nil
 	}
-	return false
+	var matched []string
+	err := filepath.WalkDir(repoRoot, func(p string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			if p != repoRoot && defaultIgnoredDirs[entry.Name()] {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !entry.Type().IsRegular() {
+			return nil
+		}
+		rel, err := filepath.Rel(repoRoot, p)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		for _, pattern := range patterns {
+			if matchGlob(pattern, rel) {
+				matched = append(matched, rel)
+				break
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(matched)
+	return matched, nil
 }

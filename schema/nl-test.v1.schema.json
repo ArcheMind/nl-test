@@ -31,8 +31,6 @@
             }
           ]
         },
-        "watch": { "type": "array", "items": { "type": "string" } },
-        "ignore": { "type": "array", "items": { "type": "string" } },
         "context": { "type": "array", "items": { "type": "string" } }
       }
     },
@@ -60,8 +58,6 @@
               }
             ]
           },
-          "watch": { "type": "array", "items": { "type": "string" } },
-          "ignore": { "type": "array", "items": { "type": "string" } },
           "context": { "type": "array", "items": { "type": "string" } },
           "spec": { "type": "string" },
           "spec_file": { "type": "string" },
@@ -82,8 +78,8 @@
                 "additionalProperties": false,
                 "properties": {
                   "run": { "type": "string" },
-                  "if_exit_0": { "type": "string", "enum": ["continue", "pass", "fail"] },
-                  "if_nonzero": { "type": "string", "enum": ["continue", "pass", "fail"] }
+                  "if_exit_0": { "type": "string", "enum": ["continue", "pass", "fail", "skip"] },
+                  "if_nonzero": { "type": "string", "enum": ["continue", "pass", "fail", "skip"] }
                 }
               }
             ]

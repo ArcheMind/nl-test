@@ -1,6 +1,7 @@
 package nltest
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
@@ -43,51 +44,63 @@ func withTempDir(fn func(workDir string) error) error {
 	return fn(dir)
 }
 
-// gitChangedFiles returns slash-separated relative paths changed since baseRef
-// (including uncommitted working-tree modifications).
-func gitChangedFiles(repoRoot, baseRef string) ([]string, error) {
-	seen := make(map[string]bool)
-	addLines := func(out []byte) {
-		for _, line := range strings.Split(string(out), "\n") {
-			trimmed := strings.TrimSpace(line)
-			if trimmed != "" {
-				seen[filepath.ToSlash(trimmed)] = true
-			}
-		}
+// writeDiffFile writes the diff of the working tree (staged, unstaged and
+// untracked files) against baseRef to a temp file and returns its path.
+func writeDiffFile(repoRoot, baseRef string) (string, error) {
+	var diff bytes.Buffer
+	tracked, err := runGit(repoRoot, false, "diff", "--binary", baseRef)
+	if err != nil {
+		return "", err
 	}
+	diff.Write(tracked)
 
-	if baseRef != "" {
-		cmd := exec.Command("git", "diff", "--name-only", baseRef+"...HEAD")
-		cmd.Dir = repoRoot
-		out, err := cmd.Output()
+	// nl-test's own state under .nl-test/ is not a project change.
+	untracked, err := runGit(repoRoot, false, "ls-files", "-z", "--others", "--exclude-standard", "--", ".", ":(exclude).nl-test")
+	if err != nil {
+		return "", err
+	}
+	for _, path := range strings.Split(string(untracked), "\x00") {
+		if path == "" {
+			continue
+		}
+		// --no-index exits 1 whenever the files differ, which is always here.
+		out, err := runGit(repoRoot, true, "diff", "--binary", "--no-index", "--", "/dev/null", path)
 		if err != nil {
-			cmd2 := exec.Command("git", "diff", "--name-only", baseRef, "HEAD")
-			cmd2.Dir = repoRoot
-			out2, err2 := cmd2.Output()
-			if err2 != nil {
-				return nil, fmt.Errorf("git diff %s: %w", baseRef, err)
-			}
-			addLines(out2)
-		} else {
-			addLines(out)
+			return "", err
 		}
+		diff.Write(out)
 	}
 
-	for _, args := range [][]string{
-		{"diff", "--name-only"},
-		{"diff", "--cached", "--name-only"},
-		{"ls-files", "--others", "--exclude-standard"},
-	} {
-		cmd := exec.Command("git", args...)
-		cmd.Dir = repoRoot
-		if out, err := cmd.Output(); err == nil {
-			addLines(out)
-		}
+	f, err := os.CreateTemp("", "nl-test-diff-*.patch")
+	if err != nil {
+		return "", err
 	}
+	if _, err := f.Write(diff.Bytes()); err != nil {
+		f.Close()
+		os.Remove(f.Name())
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(f.Name())
+		return "", err
+	}
+	fmt.Fprintf(os.Stderr, "[nl-test] diff_file base=%q path=%q bytes=%d\n", baseRef, f.Name(), diff.Len())
+	return f.Name(), nil
+}
 
-	files := make([]string, 0, len(seen))
-	for f := range seen {
-		files = append(files, f)
+func runGit(dir string, allowExit1 bool, args ...string) ([]byte, error) {
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if exitErr, ok := err.(*exec.ExitError); ok && allowExit1 && exitErr.ExitCode() == 1 {
+		err = nil
 	}
-	return files, nil
+	fmt.Fprintf(os.Stderr, "[nl-test] git dir=%q args=%q stdout_bytes=%d stderr=%q err=%v\n", dir, args, stdout.Len(), stderr.String(), err)
+	if err != nil {
+		return nil, fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.Bytes(), nil
 }

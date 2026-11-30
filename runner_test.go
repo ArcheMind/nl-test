@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"os"
+	osexec "os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -157,99 +159,6 @@ tests:
 	})
 }
 
-func TestPreflightOnlyFingerprintIgnoresAgentAndModel(t *testing.T) {
-	repo := t.TempDir()
-	if err := os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	suitePath := writeSuiteFile(t, repo, "suite.nltest.yaml", `
-version: "1"
-defaults:
-  box: whitebox
-  watch: ["app.go"]
-tests:
-  - id: pure-check
-    preflight:
-      run: "true"
-      if_exit_0: pass
-  - id: agent-check
-    spec: "Check app.go"
-`)
-	rules, err := ParseSuiteFile(suitePath)
-	if err != nil {
-		t.Fatalf("ParseSuiteFile: %v", err)
-	}
-
-	cachePath := filepath.Join(repo, ".nl-test", "cache.json")
-	r1, err := NewRunner(RunnerConfig{
-		RepoRoot:  repo,
-		CachePath: cachePath,
-		Agent:     "pi",
-		Model:     "model-a",
-		Executor:  &spyExecutor{},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	plan1, err := r1.Plan(rules)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	r2, err := NewRunner(RunnerConfig{
-		RepoRoot:  repo,
-		CachePath: cachePath,
-		Agent:     "claude",
-		Model:     "model-b",
-		Executor:  &spyExecutor{},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	plan2, err := r2.Plan(rules)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	fp1 := map[string]string{}
-	fp2 := map[string]string{}
-	for _, it := range plan1 {
-		fp1[it.Rule.ID] = it.Fingerprint
-	}
-	for _, it := range plan2 {
-		fp2[it.Rule.ID] = it.Fingerprint
-	}
-
-	if fp1["pure-check"] != fp2["pure-check"] {
-		t.Fatalf("pure-preflight fingerprint changed across agent/model overrides: %s vs %s", fp1["pure-check"], fp2["pure-check"])
-	}
-	if fp1["agent-check"] == fp2["agent-check"] {
-		t.Fatalf("agent rule fingerprint should differ across agent/model overrides, both were %s", fp1["agent-check"])
-	}
-
-	// Run under r1 so cache records PASS, then verify r2 gets a cache hit (SKIP) on pure-check.
-	if _, err := r1.Run(context.Background(), rules[:1]); err != nil {
-		t.Fatal(err)
-	}
-	r2Reloaded, err := NewRunner(RunnerConfig{
-		RepoRoot:  repo,
-		CachePath: cachePath,
-		Agent:     "claude",
-		Model:     "model-b",
-		Executor:  &spyExecutor{},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	planAfter, err := r2Reloaded.Plan(rules[:1])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if planAfter[0].Action != "SKIP" {
-		t.Fatalf("expected cache SKIP for pure-check after agent/model override, got %s (%s)", planAfter[0].Action, planAfter[0].Reason)
-	}
-}
-
 func TestPreflightAgentReporting(t *testing.T) {
 	repo := t.TempDir()
 	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("ok\n"), 0o644); err != nil {
@@ -259,7 +168,6 @@ func TestPreflightAgentReporting(t *testing.T) {
 version: "1"
 defaults:
   box: blackbox
-  watch: ["sample.txt"]
 tests:
   - id: 01-pure-pass
     preflight:
@@ -288,7 +196,7 @@ tests:
     spec: "Only needed on exit 0"
   - id: 06-hybrid-continue
     preflight:
-      run: "printf '[]\\n'"
+      run: "echo free-form notes"
       if_exit_0: continue
       if_nonzero: fail
     spec: "Evaluated by agent"
@@ -299,10 +207,8 @@ tests:
 	}
 
 	spy := &spyExecutor{verdict: StatusPass, summary: "agent ok"}
-	cachePath := filepath.Join(repo, ".nl-test", "cache.json")
 	runner, err := NewRunner(RunnerConfig{
 		RepoRoot:    repo,
-		CachePath:   cachePath,
 		Agent:       "claude",
 		Executor:    spy,
 		Concurrency: 2,
@@ -349,29 +255,6 @@ tests:
 		}
 	}
 
-	// Second run: 01-pure-pass should be a cache SKIP and still report Agent == "preflight".
-	runner2, err := NewRunner(RunnerConfig{
-		RepoRoot:  repo,
-		CachePath: cachePath,
-		Agent:     "claude",
-		Executor:  &spyExecutor{},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	report2, err := runner2.Run(context.Background(), rules[:1])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(report2.Results) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(report2.Results))
-	}
-	if report2.Results[0].Status != StatusSkip {
-		t.Fatalf("expected SKIP on cached pure-preflight rule, got %s", report2.Results[0].Status)
-	}
-	if report2.Results[0].Agent != "preflight" {
-		t.Fatalf("cached pure-preflight SKIP agent = %q, want %q", report2.Results[0].Agent, "preflight")
-	}
 }
 
 func TestPreflightFailEvidenceTail20Lines(t *testing.T) {
@@ -383,7 +266,6 @@ func TestPreflightFailEvidenceTail20Lines(t *testing.T) {
 version: "1"
 defaults:
   box: blackbox
-  watch: ["x.txt"]
 tests:
   - id: tail-fail
     preflight:
@@ -397,7 +279,6 @@ tests:
 
 	runner, err := NewRunner(RunnerConfig{
 		RepoRoot: repo,
-		NoCache:  true,
 		Executor: &spyExecutor{},
 	})
 	if err != nil {
@@ -435,63 +316,170 @@ tests:
 	}
 }
 
-func TestPreflightContinuePathContract(t *testing.T) {
-	workspace := t.TempDir()
-	if err := os.Symlink(t.TempDir(), filepath.Join(workspace, "outside")); err != nil {
+type promptExecutor struct {
+	mu       sync.Mutex
+	prompts  map[string]string
+	verdicts map[string]Status
+}
+
+func (e *promptExecutor) Execute(_ context.Context, req ExecRequest) (ExecResponse, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.prompts == nil {
+		e.prompts = map[string]string{}
+	}
+	e.prompts[req.Rule.ID] = req.Prompt
+	v := e.verdicts[req.Rule.ID]
+	if v == "" {
+		v = StatusPass
+	}
+	return ExecResponse{Verdict: v, Summary: "agent"}, nil
+}
+
+func preflightRule(id, run string, exit0, nonzero PreflightAction) Rule {
+	return Rule{ID: id, Title: id, Box: BoxWhite, Isolation: IsolationReadOnly, Body: "check",
+		Judgment:  Judgment{Mode: JudgmentBoolean, Runs: 1},
+		Preflight: &Preflight{Run: run, IfExit0: exit0, IfNonZero: nonzero}}
+}
+
+func TestPreflightEnvSkipStdoutAndState(t *testing.T) {
+	repo := t.TempDir()
+	stateDir := filepath.Join(repo, ".nl-test", "state")
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(filepath.Join(t.TempDir(), "missing"), filepath.Join(workspace, "dangling")); err != nil {
+	for id, content := range map[string]string{"fwd": "v1", "agent-fail": "old", "pre-fail": "old"} {
+		if err := os.WriteFile(filepath.Join(stateDir, id), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeState := `printf '%s' "$NEW" > "$NLTEST_STATE_OUT"`
+	rules := []Rule{
+		preflightRule("fwd", `printf 'diff=[%s]\nin=%s\nprev=' "$NLTEST_DIFF_FILE" "$NLTEST_STATE_IN"; cat "$NLTEST_STATE_IN"; echo; NEW=v2; `+writeState, PreflightContinue, PreflightFail),
+		preflightRule("skip", `NEW=s; `+writeState+`; echo nothing to review; exit 3`, PreflightContinue, PreflightSkip),
+		preflightRule("agent-fail", `NEW=new; `+writeState, PreflightContinue, PreflightFail),
+		preflightRule("pre-fail", `NEW=new; `+writeState+`; exit 1`, PreflightContinue, PreflightFail),
+	}
+	exec := &promptExecutor{verdicts: map[string]Status{"agent-fail": StatusFail}}
+	runner, err := NewRunner(RunnerConfig{RepoRoot: repo, Executor: exec})
+	if err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct {
-		name, command  string
-		exit0, nonzero PreflightAction
-		wantErr        bool
-	}{
-		{"paths and stderr", `printf '["source file.go","quote\\\".go","line\\nbreak.go","deleted.go"]'; printf 'diagnostic diff --git\\n' >&2`, PreflightContinue, PreflightFail, false},
-		{"empty list", `printf '[]'`, PreflightContinue, PreflightFail, false},
-		{"nonzero continue", `printf '["a.go"]'; exit 1`, PreflightPass, PreflightContinue, false},
-		{"raw diff rejected", `printf 'diff --git a/a.go b/a.go'`, PreflightContinue, PreflightFail, true},
-		{"empty output rejected", `true`, PreflightContinue, PreflightFail, true},
-		{"null rejected", `printf 'null'`, PreflightContinue, PreflightFail, true},
-		{"symlink traversal rejected", `printf '["outside/../a.go"]'`, PreflightContinue, PreflightFail, true},
-		{"escape rejected", `printf '["../a.go"]'`, PreflightContinue, PreflightFail, true},
-		{"absolute rejected", `printf '["/tmp/a.go"]'`, PreflightContinue, PreflightFail, true},
-		{"directory rejected", `printf '["."]'`, PreflightContinue, PreflightFail, true},
-		{"dangling symlink rejected", `printf '["dangling"]'`, PreflightContinue, PreflightFail, true},
-		{"dangling symlink child rejected", `printf '["dangling/deleted.go"]'`, PreflightContinue, PreflightFail, true},
-		{"deleted symlink escape rejected", `printf '["outside/deleted.go"]'`, PreflightContinue, PreflightFail, true},
-		{"symlink escape rejected", `printf '["outside"]'`, PreflightContinue, PreflightFail, true},
-		{"pass accepts logs", `printf 'CLEAN'`, PreflightPass, PreflightFail, false},
-		{"fail accepts logs", `printf 'failure'; printf 'details' >&2; exit 1`, PreflightPass, PreflightFail, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			action, out, err := runPreflight(context.Background(), workspace, Preflight{Run: tc.command, IfExit0: tc.exit0, IfNonZero: tc.nonzero})
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("action=%s stdout=%q stderr=%q error=%v", action, out.Stdout, out.Stderr, err)
-			}
-			if tc.name == "paths and stderr" {
-				if len(out.Files) != 4 || out.Files[0] != "source file.go" || out.Files[1] != "quote\".go" || out.Files[2] != "line\nbreak.go" {
-					t.Fatalf("special-character paths changed: %#v", out.Files)
-				}
-				prompt := BuildPrompt(Rule{}, workspace, nil, nil, out.Files)
-				if strings.Contains(prompt, "diagnostic") || !strings.Contains(out.Stderr, "diagnostic diff --git") || strings.Contains(prompt, "diff --git") {
-					t.Fatalf("stderr mixed into prompt or lost: prompt=%q stderr=%q", prompt, out.Stderr)
-				}
-			}
-		})
+	report, err := runner.Run(context.Background(), rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]Result{}
+	for _, res := range report.Results {
+		byID[res.RuleID] = res
+	}
+	if byID["fwd"].Status != StatusPass || byID["skip"].Status != StatusSkip || byID["agent-fail"].Status != StatusFail || byID["pre-fail"].Status != StatusFail {
+		t.Fatalf("unexpected statuses: %+v", report.Results)
+	}
+	if byID["skip"].Agent != "preflight" || byID["skip"].SkipReason == "" {
+		t.Fatalf("skip result: %+v", byID["skip"])
+	}
+	if _, ok := exec.prompts["skip"]; ok {
+		t.Fatal("skip action must not invoke an agent")
+	}
+
+	prompt := exec.prompts["fwd"]
+	wantOut := "diff=[]\nin=" + filepath.Join(stateDir, "fwd") + "\nprev=v1\n"
+	if !strings.Contains(prompt, "## Preflight Output") || !strings.Contains(prompt, wantOut) {
+		t.Fatalf("preflight stdout not forwarded verbatim; prompt:\n%s", prompt)
+	}
+
+	for id, want := range map[string]string{"fwd": "v2", "skip": "s", "agent-fail": "old", "pre-fail": "old"} {
+		got, err := os.ReadFile(filepath.Join(stateDir, id))
+		if err != nil || string(got) != want {
+			t.Errorf("state %s = %q (err=%v), want %q", id, got, err, want)
+		}
+		if _, err := os.Stat(filepath.Join(stateDir, id+".next")); !os.IsNotExist(err) {
+			t.Errorf("state %s: NLTEST_STATE_OUT left behind (err=%v)", id, err)
+		}
 	}
 }
 
-func TestPreflightReviewFilesAreComplete(t *testing.T) {
-	files := make([]string, 125)
-	for i := range files {
-		files[i] = fmt.Sprintf("src/file-%03d.go", i)
-	}
-	prompt := BuildPrompt(Rule{}, t.TempDir(), files, nil, files)
-	for _, path := range files {
-		if !strings.Contains(prompt, `- "`+path+`"`) {
-			t.Fatalf("review path omitted: %s", path)
+func TestDiffBaseSuppliesDiffFile(t *testing.T) {
+	repo := t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		cmd := osexec.Command("git", append([]string{"-c", "user.email=t@t", "-c", "user.name=t"}, args...)...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
 		}
+	}
+	git("init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "a.txt")
+	git("commit", "-q", "-m", "base")
+	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("changed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "新.txt"), []byte("untracked\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	pathLog := filepath.Join(t.TempDir(), "diff-path")
+	check := fmt.Sprintf(`echo "$NLTEST_DIFF_FILE" > %q; grep -q '^+changed' "$NLTEST_DIFF_FILE" && grep -q '^+untracked' "$NLTEST_DIFF_FILE"`, pathLog)
+	rules := []Rule{preflightRule("diff", check, PreflightPass, PreflightFail)}
+
+	runner, err := NewRunner(RunnerConfig{RepoRoot: repo, Executor: &spyExecutor{}, DiffBase: "HEAD"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := runner.Run(context.Background(), rules)
+	if err != nil || !report.Success() {
+		t.Fatalf("diff file missing tracked or untracked changes: err=%v report=%+v", err, report)
+	}
+	diffPath, _ := os.ReadFile(pathLog)
+	if p := strings.TrimSpace(string(diffPath)); p == "" {
+		t.Fatal("NLTEST_DIFF_FILE was empty with --diff-base")
+	} else if _, err := os.Stat(p); !os.IsNotExist(err) {
+		t.Fatalf("diff file not cleaned up: %s", p)
+	}
+
+	full, err := NewRunner(RunnerConfig{RepoRoot: repo, Executor: &spyExecutor{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err = full.Run(context.Background(), []Rule{preflightRule("full", `[ -z "$NLTEST_DIFF_FILE" ]`, PreflightPass, PreflightFail)})
+	if err != nil || !report.Success() {
+		t.Fatalf("full run must leave NLTEST_DIFF_FILE empty: err=%v report=%+v", err, report)
+	}
+}
+
+func TestPreflightActionValidation(t *testing.T) {
+	dir := t.TempDir()
+	skipOnly := writeSuiteFile(t, dir, "skip.nltest.yaml", `
+version: "1"
+defaults:
+  box: blackbox
+tests:
+  - id: skip-only
+    preflight:
+      run: "true"
+      if_exit_0: skip
+`)
+	rules, err := ParseSuiteFile(skipOnly)
+	if err != nil || !rules[0].IsPreflightOnly() {
+		t.Fatalf("skip/fail preflight must be preflight-only: err=%v", err)
+	}
+	bad := writeSuiteFile(t, dir, "bad.nltest.yaml", `
+version: "1"
+defaults:
+  box: blackbox
+tests:
+  - id: bad
+    spec: "x"
+    preflight:
+      run: "true"
+      if_exit_0: skp
+`)
+	if _, err := ParseSuiteFile(bad); err == nil {
+		t.Fatal("expected error for unknown preflight action")
 	}
 }
