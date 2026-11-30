@@ -155,22 +155,79 @@ func TestBoardErrorRemovesNewBoard(t *testing.T) {
 	}
 }
 
-func TestBoardInvalidBeforeRunIsError(t *testing.T) {
-	repo := t.TempDir()
-	path := boardPath(repo, "corrupt")
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
+func TestBoardCorruptBeforeRunIsRecovered(t *testing.T) {
+	for name, corrupt := range map[string]string{
+		"invalid":  "---\n: : :\n---\nnotes\n",
+		"unclosed": "---\nverdict: PASS\nnotes\n",
+		"none":     "just notes\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			repo := t.TempDir()
+			rule := agentRule("corrupt")
+			path := boardPath(repo, rule.ID)
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(corrupt), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			var seen string
+			exec := &mockSessionExec{onReq: func(_ context.Context, req ExecRequest) (ExecResponse, error) {
+				seen = readFile(t, req.BoardPath)
+				return ExecResponse{Verdict: StatusPass, Summary: "ok"}, nil
+			}}
+			if res := runOne(t, repo, exec, rule); res.Status != StatusPass {
+				t.Fatalf("corrupt board must be recovered, not ERROR: %+v", res)
+			}
+			want := "---\nverdict: TODO\nsummary: \"\"\nlast_verdict: \"\"\npreflight: {}\n---\n" + boardSection(rule) + "\n" + corrupt
+			if seen != want {
+				t.Fatalf("recovered board:\n%q\nwant:\n%q", seen, want)
+			}
+			info, err := os.Stat(path)
+			if err != nil || info.Mode().Perm() != 0o644 {
+				t.Fatalf("board mode = %v (err=%v), want 0644", info.Mode().Perm(), err)
+			}
+		})
 	}
-	if err := os.WriteFile(path, []byte("---\n: : :\n---\n"), 0o644); err != nil {
-		t.Fatal(err)
+}
+
+func TestParseBoardAcceptsCRLF(t *testing.T) {
+	for _, data := range []string{
+		"---\r\nverdict: FAIL\r\nsummary: crlf\r\n---\r\nbody\r\n",
+		"---\r\nverdict: FAIL\r\nsummary: crlf\r\n---",
+	} {
+		b, err := parseBoard([]byte(data))
+		if err != nil {
+			t.Fatalf("%q: %v", data, err)
+		}
+		if v, summary, err := b.verdict(); err != nil || v != StatusFail || summary != "crlf" {
+			t.Fatalf("%q: verdict=%s summary=%q err=%v", data, v, summary, err)
+		}
 	}
-	exec := &mockSessionExec{}
-	res := runOne(t, repo, exec, agentRule("corrupt"))
-	if res.Status != StatusError || exec.calls["corrupt"] != 0 {
-		t.Fatalf("corrupt board must be ERROR before any agent runs: %+v calls=%d", res, exec.calls["corrupt"])
+	b, _ := parseBoard([]byte("---\r\nverdict: FAIL\r\n---\r\nbody\r\n"))
+	if b.body != "body\r\n" {
+		t.Fatalf("CRLF body must be preserved, got %q", b.body)
 	}
-	if got := readFile(t, path); got != "---\n: : :\n---\n" {
-		t.Fatalf("corrupt board must be left as-is, got %q", got)
+}
+
+func TestRefreshSectionLeavesExactlyOneSection(t *testing.T) {
+	sec := "<SEC>"
+	begin, end := boardSectionBegin, boardSectionEnd
+	for name, c := range map[string]struct{ body, want string }{
+		"intact":        {"a\n" + begin + "\nold\n" + end + "\nb\n", "a\n<SEC>\nb\n"},
+		"missing":       {"a\n", "<SEC>\na\n"},
+		"end-deleted":   {begin + "\n# t\nagent text\n", "<SEC>\n# t\nagent text\n"},
+		"begin-deleted": {"# t\n" + end + "\nagent\n", "<SEC>\n# t\nagent\n"},
+		"duplicated":    {begin + "\nx\n" + end + "\nmid\n" + begin + "\ny\n" + end + "\ntail\n", "<SEC>\nmid\ntail\n"},
+		"stale-begin":   {begin + "\nkeep\n" + begin + "\nold\n" + end + "\nz\n", "keep\n<SEC>\nz\n"},
+	} {
+		got := refreshSection(c.body, sec)
+		if got != c.want {
+			t.Errorf("%s: got %q, want %q", name, got, c.want)
+		}
+		if strings.Count(got, begin)+strings.Count(got, end) != 0 || strings.Count(got, sec) != 1 {
+			t.Errorf("%s: not exactly one section: %q", name, got)
+		}
 	}
 }
 

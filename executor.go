@@ -306,7 +306,7 @@ func BuildPrompt(req ExecRequest) string {
 
 	if rule.Judgment.Mode == JudgmentRubric {
 		b.WriteString("\n\n## Rubric Scoring Criteria\n")
-		fmt.Fprintf(&b, "Score each criterion 0-100. The verdict is PASS iff the weighted score >= %d.\n", rule.Judgment.MinScore)
+		fmt.Fprintf(&b, "Record each criterion's 0-100 score and the weighted score in the board body; nl-test reads only the verdict. Set PASS iff the weighted score >= %d.\n", rule.Judgment.MinScore)
 		for _, c := range rule.Judgment.Criteria {
 			fmt.Fprintf(&b, "- %s (weight %d): %s\n", c.Name, c.Weight, c.Desc)
 		}

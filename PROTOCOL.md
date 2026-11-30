@@ -130,8 +130,9 @@ preserved. Each run:
 
 With `judgment.runs > 1`, each run works on its own copy of the board after the
 preflight; the first copy is persisted with the merged verdict. A board whose
-front matter is invalid before the run makes the test `ERROR` without running
-anything; fix or delete it. `.nl-test/` should be git-ignored;
+front matter is invalid or unclosed before the run is recovered: its entire old
+content becomes body text under a fresh front matter, and the run continues.
+Invalid front matter after the agent's run is still `ERROR`. `.nl-test/` should be git-ignored;
 `nl-test clean` deletes it.
 
 **Preflight contract**: `run` executes via `sh -c` with the workspace as cwd
@@ -190,7 +191,7 @@ is optional, no AI agent is invoked, and results report `agent: "preflight"`.
 ## 5. Judgment & Evidence Contract
 
 - **`boolean` mode**: Agent sets the board's `verdict` to `PASS` or `FAIL`, keeping verifiable evidence (`file:line` or command output) in the board body.
-- **`rubric` mode**: Agent scores each criterion (`0-100`) in the board body, computes the weighted score, and sets `PASS` iff `score >= min_score`.
+- **`rubric` mode**: Agent records each criterion's score (`0-100`) and the weighted score in the board body, and sets `verdict: PASS` iff the weighted score `>= min_score`. nl-test reads only the verdict; scores are not reported.
 - When `runs > 1`, `nl-test` executes `runs` independent attempts and aggregates their verdicts: `median` and `majority` take the majority verdict; `all` requires every attempt to pass.
 
 ## 6. Project NL Test Contracts
