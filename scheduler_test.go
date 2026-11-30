@@ -14,12 +14,12 @@ import (
 
 func TestBuildFilePackagesAndOversizeSlicing(t *testing.T) {
 	dir := t.TempDir()
-	// ContextWindow = 300 -> 2/3 budget = 200 tokens (1 byte = 1 token conservative bound).
-	small1 := strings.Repeat("a\n", 75) // 150 bytes -> 150 tokens
-	small2 := strings.Repeat("b\n", 75) // 150 bytes -> 150 tokens
-	small3 := strings.Repeat("c\n", 75) // 150 bytes -> 150 tokens
-	// Oversize file: 450 bytes -> 450 tokens (> 200 budget), 45 lines of 10 bytes each.
-	oversize := strings.Repeat("012345678\n", 45)
+	// ContextWindow = 300 -> 2/3 budget = 200 tokens (ASCII = ceil(bytes/4) tokens).
+	small1 := strings.Repeat("a\n", 300) // 600 ASCII bytes -> 150 tokens
+	small2 := strings.Repeat("b\n", 300) // 600 ASCII bytes -> 150 tokens
+	small3 := strings.Repeat("c\n", 300) // 600 ASCII bytes -> 150 tokens
+	// Oversize file: 1800 ASCII bytes -> 450 tokens (> 200 budget), 45 lines of 40 bytes (10 tokens) each.
+	oversize := strings.Repeat(strings.Repeat("0123456789", 4)[:39]+"\n", 45)
 
 	for name, content := range map[string]string{
 		"a.go": small1,
@@ -65,13 +65,32 @@ func TestBuildFilePackagesAndOversizeSlicing(t *testing.T) {
 
 func TestBuildFilePackagesOversizeSingleLineError(t *testing.T) {
 	dir := t.TempDir()
-	// Single line of 250 bytes -> 250 tokens > budget 200.
-	if err := os.WriteFile(filepath.Join(dir, "minified.js"), []byte(strings.Repeat("x", 250)), 0o644); err != nil {
+	// Single line of 1000 ASCII bytes -> 250 tokens > budget 200.
+	if err := os.WriteFile(filepath.Join(dir, "minified.js"), []byte(strings.Repeat("x", 1000)), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	_, err := BuildFilePackages(dir, []string{"minified.js"}, 300)
 	if err == nil || !strings.Contains(err.Error(), "oversize line") {
 		t.Fatalf("expected explicit oversize line error, got %v", err)
+	}
+}
+
+func TestEstimateContentTokens(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+		want    int
+	}{
+		{"empty", "", 0},
+		{"pure ASCII", "abcdefghi", 3},
+		{"pure CJK", "你好世界，こんにちはカタカナ한국어", 17},
+		{"mixed", "hello 世界 ！é", 2 + 2 + 1 + 2},
+		{"invalid UTF-8", "\xff\xfe", 2},
+	}
+	for _, tc := range cases {
+		if got := EstimateContentTokens([]byte(tc.content)); got != tc.want {
+			t.Errorf("%s: got %d, want %d", tc.name, got, tc.want)
+		}
 	}
 }
 
@@ -164,10 +183,10 @@ func (m *mockSchedulerExec) ExecuteWithSession(ctx context.Context, req ExecRequ
 
 func TestSchedulerGlobalCapFairnessAndSteer(t *testing.T) {
 	dir := t.TempDir()
-	// 4 files of 150 bytes each -> 4 packages at window=300 (budget=200).
+	// 4 files of 600 ASCII bytes (150 tokens) each -> 4 packages at window=300 (budget=200).
 	for i := 1; i <= 4; i++ {
 		name := fmt.Sprintf("f%d.go", i)
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(strings.Repeat("x\n", 75)), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(strings.Repeat("x\n", 300)), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -313,9 +332,9 @@ func TestSchedulerCancelThenReturnPassIsError(t *testing.T) {
 
 func TestSchedulerAffinityAndRotationWithHandoff(t *testing.T) {
 	dir := t.TempDir()
-	// 3 files, each 150 bytes -> 3 packages at window=300 (budget=200).
+	// 3 files, each 600 ASCII bytes (150 tokens) -> 3 packages at window=300 (budget=200).
 	for _, name := range []string{"p1.go", "p2.go", "p3.go"} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(strings.Repeat("y\n", 75)), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(strings.Repeat("y\n", 300)), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -386,8 +405,8 @@ func TestSchedulerAffinityAndRotationWithHandoff(t *testing.T) {
 
 func TestPartialSegmentRotationAndDeterministicAggregate(t *testing.T) {
 	dir := t.TempDir()
-	// 450 bytes -> 3 segments for big.go at window=300 (budget=200).
-	if err := os.WriteFile(filepath.Join(dir, "big.go"), []byte(strings.Repeat("012345678\n", 45)), 0o644); err != nil {
+	// 1800 ASCII bytes (450 tokens) -> 3 segments for big.go at window=300 (budget=200).
+	if err := os.WriteFile(filepath.Join(dir, "big.go"), []byte(strings.Repeat(strings.Repeat("0123456789", 4)[:39]+"\n", 45)), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -546,7 +565,7 @@ func TestSchedulerParentCancelLatePassIsError(t *testing.T) {
 func TestSchedulerLiveOverflowFinishesTurnAndRetiresSession(t *testing.T) {
 	dir := t.TempDir()
 	for _, name := range []string{"o1.go", "o2.go", "z1.go"} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(strings.Repeat("k\n", 75)), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(strings.Repeat("k\n", 300)), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}

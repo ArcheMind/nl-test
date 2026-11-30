@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -75,15 +77,34 @@ func (p FilePackage) Labels() []string {
 	return out
 }
 
-// EstimateContentTokens returns a conservative byte-based upper bound
-// (1 byte = 1 token) used strictly for file-package packing so arbitrary
-// code or non-ASCII text cannot exceed the 2/3 context-window package budget.
+// EstimateContentTokens returns a conservative character-class upper bound
+// used strictly for file-package packing so content cannot exceed the 2/3
+// context-window package budget: CJK/fullwidth runes count 1 token each, ASCII
+// counts ceil(n/4), other runes and invalid UTF-8 bytes count their byte length.
 // It is an upper-bound packing metric, distinct from provider-measured runtime context usage.
-func EstimateContentTokens(byteLen int) int {
-	if byteLen <= 0 {
-		return 0
+func EstimateContentTokens(content []byte) int {
+	ascii, tokens := 0, 0
+	for i := 0; i < len(content); {
+		r, size := utf8.DecodeRune(content[i:])
+		i += size
+		switch {
+		case r < utf8.RuneSelf:
+			ascii++
+		case r == utf8.RuneError && size == 1:
+			tokens++
+		case isCJKOrFullwidth(r):
+			tokens++
+		default:
+			tokens += size
+		}
 	}
-	return byteLen
+	return tokens + (ascii+3)/4
+}
+
+func isCJKOrFullwidth(r rune) bool {
+	return unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul) ||
+		(r >= 0x3000 && r <= 0x303F) || // CJK symbols and punctuation
+		(r >= 0xFF00 && r <= 0xFFEF) // halfwidth and fullwidth forms
 }
 
 // PackageBudget returns the maximum estimated file-content tokens allowed per
@@ -168,7 +189,7 @@ func sliceFileForBudget(workDir, relPath string, budget int) ([]FileSlice, error
 		}
 	}
 
-	est := EstimateContentTokens(len(data))
+	est := EstimateContentTokens(data)
 	if est <= budget {
 		return []FileSlice{{
 			Path:                   relPath,
@@ -189,35 +210,33 @@ func sliceFileForBudget(workDir, relPath string, budget int) ([]FileSlice, error
 		}}, nil
 	}
 
+	// Per-line ASCII rounding makes the summed estimate >= the whole-content estimate.
 	var slices []FileSlice
 	startLine := 1
-	curBytes := 0
+	curTokens := 0
 	for i, line := range lines {
 		lineNum := i + 1
-		lineBytes := len(line)
-		lineTokens := EstimateContentTokens(lineBytes)
+		lineTokens := EstimateContentTokens(line)
 		if lineTokens > budget {
 			return nil, fmt.Errorf("oversize line in %s (line %d: estimated %d content tokens > 2/3 window budget %d)", relPath, lineNum, lineTokens, budget)
 		}
-		if curBytes > 0 && EstimateContentTokens(curBytes+lineBytes) > budget {
+		if lineNum > startLine && curTokens+lineTokens > budget {
 			slices = append(slices, FileSlice{
 				Path:                   relPath,
 				StartLine:              startLine,
 				EndLine:                lineNum - 1,
-				EstimatedContentTokens: EstimateContentTokens(curBytes),
+				EstimatedContentTokens: curTokens,
 			})
 			startLine = lineNum
-			curBytes = 0
+			curTokens = 0
 		}
-		curBytes += lineBytes
+		curTokens += lineTokens
 	}
-	if curBytes > 0 {
-		slices = append(slices, FileSlice{
-			Path:                   relPath,
-			StartLine:              startLine,
-			EndLine:                len(lines),
-			EstimatedContentTokens: EstimateContentTokens(curBytes),
-		})
-	}
+	slices = append(slices, FileSlice{
+		Path:                   relPath,
+		StartLine:              startLine,
+		EndLine:                len(lines),
+		EstimatedContentTokens: curTokens,
+	})
 	return slices, nil
 }

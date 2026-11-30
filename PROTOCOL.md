@@ -114,7 +114,7 @@ If `.nl-test/cache.json` records a `PASS` for the exact same fingerprint (and `-
 
 - **Global active-agent cap (`--concurrency`, default `3`)**: Limits total active agent turns across all tests and file packages.
 - **File packaging & context window (`--context-window`, default `25000`)**:
-  - Minimum schedulable unit is `test x file package`, with a conservative byte-based content upper bound (`1 byte = 1 token`) <= `2/3` of `--context-window` (distinct from provider-measured runtime context usage). Oversize files are split into bounded line segments, and a file is marked completed only after all its segments finish.
+  - Minimum schedulable unit is `test x file package`, with a conservative content-token upper bound (CJK/fullwidth character = 1 token, ASCII = `ceil(bytes/4)`, other non-ASCII = UTF-8 byte length) <= `2/3` of `--context-window` (distinct from provider-measured runtime context usage). Oversize files are split into bounded line segments, and a file is marked completed only after all its segments finish.
   - Different tests are prioritized over extra packages of the same test; idle same-test sessions are reused when provider-measured context usage is within `--context-window`; spare slots run parallel packages of a large test.
   - Every same-test package assignment sends an English live steer to other active workers on that test naming the newly claimed files/segments.
   - When provider-measured context usage exceeds `--context-window` (or is unavailable), the session rotates to a fresh agent generation with an English handoff of completed/scanned files.
