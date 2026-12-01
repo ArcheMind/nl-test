@@ -5,7 +5,7 @@ go 1.26.0
 require gopkg.in/yaml.v3 v3.0.1
 
 require (
-	github.com/ArcheMind/sessionman v0.22.3-0.20261128110022-0f6ac486ac14
+	github.com/ArcheMind/sessionman v0.23.1
 	github.com/ArcheMind/sessionman-protocol/go v0.5.1-0.20261127114608-b54b53e3fa6e // indirect
 	github.com/dustin/go-humanize v1.0.1 // indirect
 	github.com/google/uuid v1.6.0 // indirect
@@ -20,5 +20,3 @@ require (
 	modernc.org/memory v1.11.0 // indirect
 	modernc.org/sqlite v1.39.1 // indirect
 )
-
-replace github.com/ArcheMind/sessionman => ../sessionman

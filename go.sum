@@ -1,5 +1,5 @@
-github.com/ArcheMind/sessionman v0.22.3-0.20261128110022-0f6ac486ac14 h1:gvFJBqx+uYLdOP3VjNh9Imyf/g6gUKK5WGZ44J1CuBM=
-github.com/ArcheMind/sessionman v0.22.3-0.20261128110022-0f6ac486ac14/go.mod h1:/66djop/RjBwdcPcoVz3nRYSty92jjWYe/XnTXczCh8=
+github.com/ArcheMind/sessionman v0.23.1 h1:g7wDEewxMbnza4AriUNUc2iWcDbmQ9AUG22NPEe9kXI=
+github.com/ArcheMind/sessionman v0.23.1/go.mod h1:/66djop/RjBwdcPcoVz3nRYSty92jjWYe/XnTXczCh8=
 github.com/ArcheMind/sessionman-protocol/go v0.5.1-0.20261127114608-b54b53e3fa6e h1:PVCi+A0KR0fDVo3V8pe54IaB4lsUQvMLhrcutztsWso=
 github.com/ArcheMind/sessionman-protocol/go v0.5.1-0.20261127114608-b54b53e3fa6e/go.mod h1:AaOepqkfoty4F2JhIMqSFQ2PpbGIGhI0Q1CUbCJwfec=
 github.com/dustin/go-humanize v1.0.1 h1:GzkhY7T5VNhEkwH0PVJgjz+fX1rhBrR7pRT3mDkpeCY=
