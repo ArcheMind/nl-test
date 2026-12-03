@@ -2,9 +2,11 @@ package nltest
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	smsession "github.com/ArcheMind/sessionman/sdk/session"
@@ -88,7 +90,7 @@ done
 			t.Fatal(err)
 		}
 		want := filepath.Join(home, ".local", "state", "nl-test", "sessions")
-		if !strings.HasPrefix(string(data), want+"\n") || !strings.Contains(string(data), "--app_data_dir=") {
+		if !strings.HasPrefix(string(data), want+string(filepath.Separator)) || !strings.Contains(string(data), "--app_data_dir=") {
 			t.Fatalf("SDK persistent=%v did not isolate session: %s", persistent, data)
 		}
 	}
@@ -108,7 +110,7 @@ func TestSMTurnRequestUsesIsolatedDirectories(t *testing.T) {
 	if turn.ConfigDir != want {
 		t.Fatalf("ConfigDir = %q, want %q", turn.ConfigDir, want)
 	}
-	wantSessions := filepath.Join(home, ".local", "state", "nl-test", "sessions")
+	wantSessions := filepath.Join(home, ".local", "state", "nl-test", "sessions", sessionKey(req))
 	if turn.SessionDir != wantSessions {
 		t.Fatalf("SessionDir = %q, want %q", turn.SessionDir, wantSessions)
 	}
@@ -155,7 +157,7 @@ func TestSMExecutorIsolatesSessionsForEveryAgent(t *testing.T) {
 				t.Fatal(err)
 			}
 			args := strings.Split(strings.TrimSpace(string(data)), "\n")
-			want := filepath.Join(home, ".local", "state", "nl-test", "sessions")
+			want := filepath.Join(home, ".local", "state", "nl-test", "sessions", sessionKey(ExecRequest{}))
 			if len(args) < 4 || args[0] != "--session-dir" || args[1] != want || args[2] != "--config-dir" || args[3] != filepath.Join(home, ".local", "state", "nl-test", "config") {
 				t.Fatalf("missing isolated session directory: %q", args)
 			}
@@ -207,7 +209,7 @@ cat >/dev/null
 				t.Fatal(err)
 			}
 			lines := strings.Split(string(data), "\n")
-			sessions := filepath.Join(home, ".local", "state", "nl-test", "sessions")
+			sessions := filepath.Join(home, ".local", "state", "nl-test", "sessions", sessionKey(ExecRequest{}))
 			if lines[3] != sessions {
 				t.Fatalf("child session root = %q, want %q", lines[3], sessions)
 			}
@@ -254,5 +256,76 @@ cat >/dev/null
 				t.Fatal("SDK changed parent session directory")
 			}
 		})
+	}
+}
+
+func TestSessionDirIsPerTestAndStable(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	dir := func(repo, id string) string {
+		turn, err := smTurnRequest("pi", ExecRequest{RepoRoot: repo, Rule: Rule{ID: id}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return turn.SessionDir
+	}
+	if dir("/r", "a") != dir("/r", "a") {
+		t.Fatal("session dir not stable for one test; continuation would lose its session")
+	}
+	if dir("/r", "a") == dir("/r", "b") || dir("/r", "a") == dir("/other", "a") {
+		t.Fatal("distinct tests share a session dir")
+	}
+}
+
+// Regression: concurrent tests sharing one session dir made sm's prepare race
+// ("remove generated entry .../pi/skills: directory not empty").
+func TestConcurrentSessionPrepareDoesNotRace(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	for _, key := range []string{"PI_CODING_AGENT_DIR", "SM_SESSION_DIR", "SM_CONFIG_DIR"} {
+		t.Setenv(key, "")
+		t.Setenv("SM_NATIVE_"+key, "")
+	}
+	skills := filepath.Join(home, ".agents", "skills", "s")
+	if err := os.MkdirAll(skills, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 50; i++ {
+		if err := os.WriteFile(filepath.Join(skills, fmt.Sprintf("f%d.md", i)), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	binDir := filepath.Join(home, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "pi"), []byte("#!/bin/sh\ncat >/dev/null\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for round := 0; round < 20; round++ {
+		var wg sync.WaitGroup
+		errs := make(chan error, 8)
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				turn, err := smTurnRequest("pi", ExecRequest{WorkDir: home, RepoRoot: home, Rule: Rule{ID: fmt.Sprintf("rule-%d", i)}})
+				if err != nil {
+					errs <- err
+					return
+				}
+				handle, err := smsession.Open(turn)
+				if err != nil {
+					errs <- err
+					return
+				}
+				handle.Close()
+			}(i)
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("round %d: %v", round, err)
+		}
 	}
 }

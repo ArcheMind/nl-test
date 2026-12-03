@@ -3,6 +3,8 @@ package nltest
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -70,13 +72,21 @@ func isolatedDir(name string) (string, error) {
 	return dir, nil
 }
 
+// sessionKey gives each test its own session dir: sm regenerates entries
+// under the session dir on every launch, so concurrent tests sharing one race.
+// It is stable per repo and test so session continuation finds its session.
+func sessionKey(req ExecRequest) string {
+	sum := sha256.Sum256([]byte(req.RepoRoot + "\x00" + req.Rule.ID))
+	return hex.EncodeToString(sum[:8])
+}
+
 // smTurnRequest builds the base sm request shared by every SDK call site.
 func smTurnRequest(agent string, req ExecRequest) (smsdk.TurnRequest, error) {
 	configDir, err := isolatedDir("config")
 	if err != nil {
 		return smsdk.TurnRequest{}, err
 	}
-	sessionDir, err := isolatedDir("sessions")
+	sessionDir, err := isolatedDir(filepath.Join("sessions", sessionKey(req)))
 	if err != nil {
 		return smsdk.TurnRequest{}, err
 	}
