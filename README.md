@@ -11,6 +11,8 @@ Natural-language test & rule verifier powered by coding agents, with parallel sc
 - **CI integration**: Supports `text`, `json`, `junit` (JUnit XML), and `github` (`::error` annotations + `GITHUB_STEP_SUMMARY`) output formats.
 - **SessionMan (`sm`) native**: Built-in `SDKExecutor` dispatches tests through `github.com/ArcheMind/sessionman/sdk` and `sdk/session` across `pi`, `agy`, `claude`, and `codex`, with a live mid-turn steer suggesting `/compact` when a session crosses the suggested `--context-window`.
 
+Agent configuration and evaluation sessions stay under `~/.local/state/nl-test/config` and `~/.local/state/nl-test/sessions` for both SDK and CLI execution, separate from personal agent sessions.
+
 ## Quick Start
 
 ```bash

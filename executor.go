@@ -57,32 +57,36 @@ func ResolveExecutor(name, defaultAgent string) (Executor, error) {
 	}
 }
 
-// isolatedConfigDir keeps nl-test's agent spawns off the user's own agent
-// config so verdicts don't depend on personal skills, prompts or settings.
-func isolatedConfigDir() (string, error) {
+// isolatedDir keeps evaluation configuration and sessions separate from personal agent data.
+func isolatedDir(name string) (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return "", fmt.Errorf("resolve HOME for nl-test config dir: %w", err)
+		return "", fmt.Errorf("resolve HOME for nl-test %s dir: %w", name, err)
 	}
-	dir := filepath.Join(home, ".local", "state", "nl-test", "config")
+	dir := filepath.Join(home, ".local", "state", "nl-test", name)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", fmt.Errorf("create nl-test config dir %s: %w", dir, err)
+		return "", fmt.Errorf("create nl-test %s dir %s: %w", name, dir, err)
 	}
 	return dir, nil
 }
 
 // smTurnRequest builds the base sm request shared by every SDK call site.
 func smTurnRequest(agent string, req ExecRequest) (smsdk.TurnRequest, error) {
-	configDir, err := isolatedConfigDir()
+	configDir, err := isolatedDir("config")
+	if err != nil {
+		return smsdk.TurnRequest{}, err
+	}
+	sessionDir, err := isolatedDir("sessions")
 	if err != nil {
 		return smsdk.TurnRequest{}, err
 	}
 	return smsdk.TurnRequest{
-		Agent:     agent,
-		Cwd:       req.WorkDir,
-		Model:     req.Model,
-		Mode:      req.Mode,
-		ConfigDir: configDir,
+		Agent:      agent,
+		Cwd:        req.WorkDir,
+		Model:      req.Model,
+		Mode:       req.Mode,
+		ConfigDir:  configDir,
+		SessionDir: sessionDir,
 	}, nil
 }
 
@@ -163,7 +167,11 @@ func (e SMExecutor) ExecuteWithSession(ctx context.Context, req ExecRequest, _ f
 }
 
 func (e SMExecutor) execAgentExec(ctx context.Context, bin, agent string, req ExecRequest) (ExecResponse, error) {
-	args := []string{"agent", "exec", agent}
+	turn, err := smTurnRequest(agent, req)
+	if err != nil {
+		return ExecResponse{Verdict: StatusError, Summary: err.Error()}, err
+	}
+	args := []string{"--session-dir", turn.SessionDir, "--config-dir", turn.ConfigDir, "agent", "exec", agent}
 	if req.Model != "" {
 		args = append(args, "--model", req.Model)
 	}
@@ -176,7 +184,7 @@ func (e SMExecutor) execAgentExec(ctx context.Context, bin, agent string, req Ex
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	err := cmd.Run()
+	err = cmd.Run()
 	logf("sm_exec rule=%s args=%q stdout=%q stderr=%q err=%v", req.Rule.ID, args, stdout.String(), stderr.String(), err)
 	if err != nil {
 		errMsg := strings.TrimSpace(stderr.String())
@@ -189,7 +197,11 @@ func (e SMExecutor) execAgentExec(ctx context.Context, bin, agent string, req Ex
 }
 
 func (e SMExecutor) execSessionContinue(ctx context.Context, bin, agent string, req ExecRequest) (ExecResponse, error) {
-	args := []string{"--json", "session", "continue", agent}
+	turn, err := smTurnRequest(agent, req)
+	if err != nil {
+		return ExecResponse{Verdict: StatusError, Summary: err.Error()}, err
+	}
+	args := []string{"--session-dir", turn.SessionDir, "--config-dir", turn.ConfigDir, "--json", "session", "continue", agent}
 	if req.Model != "" {
 		args = append(args, "--model", req.Model)
 	}
