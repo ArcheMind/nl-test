@@ -33,6 +33,7 @@ type Result struct {
 	Summary              string        `json:"summary,omitempty"`
 	Evidence             []string      `json:"evidence,omitempty"`
 	SkipReason           string        `json:"skip_reason,omitempty"`
+	SelectionReason      string        `json:"selection_reason,omitempty"`
 	Agent                string        `json:"agent,omitempty"`
 	Duration             time.Duration `json:"duration_ns"`
 	DurationMS           int64         `json:"duration_ms"`
@@ -118,11 +119,17 @@ func (r *Runner) Run(ctx context.Context, rules []Rule) (Report, error) {
 		r.diffFile = path
 	}
 
+	if err := r.checkOnly(rules); err != nil {
+		return Report{}, err
+	}
 	var contracts, ordinary []Rule
+	reasons := make(map[string]string)
 	for _, rule := range rules {
-		if !r.selected(rule, rules) {
+		ok, reason := r.selected(rule, rules)
+		if !ok {
 			continue
 		}
+		reasons[rule.ID] = reason
 		if rule.Meta {
 			contracts = append(contracts, rule)
 		} else {
@@ -130,6 +137,9 @@ func (r *Runner) Run(ctx context.Context, rules []Rule) (Report, error) {
 		}
 	}
 	metaReport := r.runRules(ctx, contracts, "")
+	for i := range metaReport.Results {
+		metaReport.Results[i].SelectionReason = reasons[metaReport.Results[i].RuleID]
+	}
 	if ctx.Err() != nil && metaReport.Success() && len(metaReport.Results) > 0 {
 		result := &metaReport.Results[0]
 		if result.Status == StatusSkip {
@@ -158,23 +168,49 @@ func (r *Runner) Run(ctx context.Context, rules []Rule) (Report, error) {
 	return report, nil
 }
 
-func (r *Runner) selected(rule Rule, rules []Rule) bool {
-	if len(r.cfg.Only) == 0 || r.cfg.Only[rule.ID] {
-		return true
+func (r *Runner) checkOnly(rules []Rule) error {
+	known := make(map[string]bool, len(rules))
+	for _, rule := range rules {
+		known[rule.ID] = true
 	}
-	if rule.Meta {
-		for _, target := range rules {
-			if target.Meta || !r.cfg.Only[target.ID] {
-				continue
-			}
-			for _, path := range rule.MetaFiles {
-				if path == target.Path {
-					return true
-				}
+	var unknown []string
+	for id := range r.cfg.Only {
+		if !known[id] {
+			unknown = append(unknown, id)
+		}
+	}
+	if len(unknown) > 0 {
+		sort.Strings(unknown)
+		return fmt.Errorf("--only: unknown test ID(s): %s", strings.Join(unknown, ", "))
+	}
+	return nil
+}
+
+// selected reports whether rule runs; the reason is set only when --only did
+// not name the rule but a contract gate pulled it in.
+func (r *Runner) selected(rule Rule, rules []Rule) (bool, string) {
+	if len(r.cfg.Only) == 0 || r.cfg.Only[rule.ID] {
+		return true, ""
+	}
+	if !rule.Meta {
+		return false, ""
+	}
+	var governed []string
+	for _, target := range rules {
+		if target.Meta || !r.cfg.Only[target.ID] {
+			continue
+		}
+		for _, path := range rule.MetaFiles {
+			if path == target.Path {
+				governed = append(governed, target.ID)
+				break
 			}
 		}
 	}
-	return false
+	if len(governed) == 0 {
+		return false, ""
+	}
+	return true, "mandatory project NL Test contract (meta.nltest.yaml) governing --only " + strings.Join(governed, ", ")
 }
 
 // runRules skips every rule with skipReason when it is non-empty.

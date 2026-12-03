@@ -60,6 +60,9 @@ Preflight stdout and stderr are diagnostics only. See
 Place a standard suite at `nl-tests/meta.nltest.yaml` to define rules for the
 project's NL Test definitions. Applicable contracts run before ordinary tests;
 failure blocks execution, including when selecting ordinary tests with `--only`.
+`--only` always runs the contracts governing the named tests; the report marks
+each such contract with an `included:` line saying why it ran. An unknown
+`--only` ID is an error.
 Nested meta suites apply to their directory and descendants. Each contract runs
 in one agent session that receives the governed test paths as its review scope.
 

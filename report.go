@@ -40,6 +40,11 @@ func writeTextReport(w io.Writer, report Report) error {
 			res.Status, res.RuleID, res.DurationMS, detail); err != nil {
 			return err
 		}
+		if res.SelectionReason != "" {
+			if _, err := fmt.Fprintf(w, "        included: %s\n", res.SelectionReason); err != nil {
+				return err
+			}
+		}
 		for _, ev := range res.Evidence {
 			if _, err := fmt.Fprintf(w, "        evidence: %s\n", ev); err != nil {
 				return err

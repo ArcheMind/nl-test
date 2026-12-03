@@ -133,3 +133,37 @@ func TestActiveContractCancellationBlocksBusiness(t *testing.T) {
 		}
 	}
 }
+func TestOnlyExplainsRetainedContracts(t *testing.T) {
+	root, _, rules := contractFixture(t)
+	exec := &contractExecutor{verdict: StatusPass}
+	runner, err := NewRunner(RunnerConfig{RepoRoot: root, Executor: exec, Only: map[string]bool{"child-test": true}, Concurrency: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := runner.Run(context.Background(), rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, res := range report.Results {
+		explained := strings.Contains(res.SelectionReason, "governing --only child-test")
+		if res.RuleID == "child-test" && res.SelectionReason != "" || res.RuleID != "child-test" && !explained {
+			t.Fatalf("%s selection reason %q", res.RuleID, res.SelectionReason)
+		}
+	}
+	var out strings.Builder
+	if err := FormatReport(&out, report, "text"); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(out.String(), "included: mandatory project NL Test contract") != 2 {
+		t.Fatalf("text report does not explain retained contracts:\n%s", out.String())
+	}
+}
+func TestOnlyRejectsUnknownID(t *testing.T) {
+	root, _, rules := contractFixture(t)
+	exec := &contractExecutor{verdict: StatusPass}
+	runner, _ := NewRunner(RunnerConfig{RepoRoot: root, Executor: exec, Only: map[string]bool{"child-test": true, "typo-test": true}, Concurrency: 1})
+	_, err := runner.Run(context.Background(), rules)
+	if err == nil || !strings.Contains(err.Error(), "typo-test") || len(exec.calls) != 0 {
+		t.Fatalf("err=%v calls=%v", err, exec.calls)
+	}
+}

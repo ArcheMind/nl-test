@@ -203,7 +203,9 @@ tests in those subtrees are subject to both ancestor and local contracts.
 `nl-test run` finishes all applicable contracts before starting ordinary tests.
 Any contract failure or error blocks the selected ordinary tests and makes the
 run unsuccessful. `--only` retains contracts applying to the selected ordinary
-tests; it cannot bypass them. Contracts use the normal executor, evidence,
+tests; it cannot bypass them, and each retained contract's result carries a
+`selection_reason` (text report: `included:`). An unknown `--only` ID fails
+the run before any test executes. Contracts use the normal executor, evidence,
 and reporting. `list` includes contracts without executing them.
 
 Each contract runs in one agent session. Its prompt lists the governed ordinary
